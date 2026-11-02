@@ -109,14 +109,15 @@ def generate_scenario_1_normal() -> List[TrajectoryPoint]:
     step_dist = speed * step_sec
     points: List[TrajectoryPoint] = []
 
+    # Realistic, directed household walking: starts near living area (x=10, y=15),
+    # moves along garden pathway towards east-northeast with gentle natural curvature.
+    # Directed transit maintains low spatial closure (<0.40) and low loop metric (<0.10),
+    # classifying cleanly as NORMAL while staying comfortably inside Home A (distance <130m < 200m).
     x, y = 10.0, 15.0
-    heading = 45.0
+    base_heading = 55.0
     for i in range(num_points):
-        # Smoothly curve through rooms/courtyard, bounded within ~45m of Home A center
         t = i / (num_points - 1)
-        target_angle = (360.0 * 1.5 * t + 25.0 * math.sin(t * 7.0)) % 360.0
-        diff = (target_angle - heading + 180.0) % 360.0 - 180.0
-        heading = (heading + diff * 0.25) % 360.0
+        heading = (base_heading + 22.0 * math.sin(t * math.pi * 1.5)) % 360.0
 
         dx = step_dist * math.sin(math.radians(heading))
         dy = step_dist * math.cos(math.radians(heading))
@@ -431,37 +432,39 @@ def fetch_latest_timestamp(backend_url: str, user_id: str) -> Optional[datetime]
     return None
 
 
+MAX_SESSION_CONTINUITY_GAP_SEC = 300.0
+DEFAULT_START_LEAD_SEC = 5.0
+
+
 def calculate_scenario_start_time(
     backend_url: str,
     spec: ScenarioSpec,
     now_utc: datetime,
 ) -> datetime:
-    """Compute safe starting timestamp enforcing monotonicity and non-future bounds."""
+    """Compute safe starting timestamp enforcing monotonicity, continuity, and non-future bounds."""
     latest_ts = fetch_latest_timestamp(backend_url, spec.user_id)
-    sim_duration = (spec.num_points - 1) * spec.step_seconds
 
-    # Special preflight for Scenario 5: Must pre-validate full two-window span (242.0s)
-    if spec.id == 5:
-        total_span = 242.0  # 120s (Win 1) + 2s (Gap) + 120s (Win 2)
-        start_time = latest_ts + timedelta(seconds=2.0) if latest_ts else now_utc - timedelta(seconds=total_span + 10.0)
-        final_fix_time = start_time + timedelta(seconds=total_span)
-        if final_fix_time > now_utc:
-            wait_sec = math.ceil((final_fix_time - now_utc).total_seconds())
-            raise ValueError(
-                f"Two-Window Preflight Guard Failed: Scenario 5 & 6 (242s total duration) would complete {wait_sec}s "
-                f"in the future at {final_fix_time.isoformat()}. Please wait {wait_sec} seconds before starting Scenario 5."
-            )
-        return start_time
+    # Session freshness check:
+    # If the latest telemetry is within 300s, continue sequentially from that timestamp.
+    # If it is older than 300s (or absent/in the future), start a fresh session anchored ~5s before live transmission.
+    is_recent_session = (
+        latest_ts is not None
+        and 0.0 <= (now_utc - latest_ts).total_seconds() <= MAX_SESSION_CONTINUITY_GAP_SEC
+    )
 
-    # Standard scenario calculation
-    start_time = latest_ts + timedelta(seconds=2.0) if latest_ts else now_utc - timedelta(seconds=sim_duration + 10.0)
-    end_time = start_time + timedelta(seconds=sim_duration)
+    if is_recent_session:
+        start_time = latest_ts + timedelta(seconds=2.0)
+    else:
+        # Anchor the first telemetry timestamp approximately 5 seconds before the first live transmission
+        start_time = now_utc - timedelta(seconds=DEFAULT_START_LEAD_SEC)
 
-    if end_time > now_utc:
-        wait_sec = math.ceil((end_time - now_utc).total_seconds())
+    # Non-future guard for initial point
+    if start_time > now_utc:
+        wait_sec = math.ceil((start_time - now_utc).total_seconds())
         raise ValueError(
-            f"Timestamp Guard Failed: Scenario {spec.id} would finish {wait_sec}s into the future at "
-            f"{end_time.isoformat()}. Please wait {wait_sec} seconds before running."
+            f"Timestamp Guard Failed: Scenario {spec.id} starting timestamp {start_time.isoformat()} "
+            f"would be {wait_sec}s into the future at wall clock {now_utc.isoformat()}. "
+            f"Please wait {wait_sec} seconds before running."
         )
 
     return start_time
@@ -513,18 +516,19 @@ def build_telemetry_payload(
 def run_scenario(
     spec: ScenarioSpec,
     backend_url: str = "http://127.0.0.1:8000",
-    playback_interval_sec: float = 1.0,
+    playback_interval_sec: Optional[float] = None,
     dry_run: bool = False,
 ) -> bool:
     """Execute a single scenario with live console telemetry and risk tracking."""
     now_utc = datetime.now(timezone.utc)
     points = spec.generator()
+    pace = playback_interval_sec if playback_interval_sec is not None else spec.step_seconds
 
     print("\n" + "=" * 90)
     print(f"SCENARIO {spec.id}: {spec.name.upper()} ({spec.user_id})")
     print(f"Points:        {len(points)} (Step interval: {spec.step_seconds}s)")
     print(f"Sim Duration:  {(len(points) - 1) * spec.step_seconds:.1f}s")
-    print(f"Playback Pace: {playback_interval_sec}s/point (~{(len(points) - 1) * playback_interval_sec:.0f}s live)")
+    print(f"Playback Pace: {pace}s/point (~{(len(points) - 1) * pace:.0f}s live)")
     print(f"Goal:          {spec.description}")
     print("=" * 90)
 
@@ -559,7 +563,15 @@ def run_scenario(
 
     with httpx.Client(timeout=10.0) as client:
         for idx, pt in enumerate(points):
-            t_iso = (start_time + timedelta(seconds=idx * spec.step_seconds)).isoformat()
+            t_dt = start_time + timedelta(seconds=idx * spec.step_seconds)
+            curr_wall = datetime.now(timezone.utc)
+            if t_dt > curr_wall:
+                wait_sec = math.ceil((t_dt - curr_wall).total_seconds())
+                raise ValueError(
+                    f"Timestamp Guard Failed: Telemetry point {idx+1}/{len(points)} timestamp {t_dt.isoformat()} "
+                    f"is {wait_sec}s in the future relative to wall clock {curr_wall.isoformat()}."
+                )
+            t_iso = t_dt.isoformat()
             payload = build_telemetry_payload(spec.user_id, t_iso, pt)
 
             try:
@@ -603,8 +615,8 @@ def run_scenario(
                 if top_f:
                     print(f"    >>> Explainability: {top_f[0].get('feature')} (SHAP: {top_f[0].get('shap_value'):.2f})")
 
-            if playback_interval_sec > 0 and idx < len(points) - 1:
-                time.sleep(playback_interval_sec)
+            if pace > 0 and idx < len(points) - 1:
+                time.sleep(pace)
 
     print("\n>>> Scenario execution complete. Expected outcome:")
     print(f"    {spec.expected_outcome}")
@@ -644,8 +656,8 @@ def main() -> None:
     parser.add_argument(
         "--playback-interval",
         type=float,
-        default=1.0,
-        help="Sleep delay in seconds between telemetry POSTs (default: 1.0s for ~60s live playback)",
+        default=None,
+        help="Sleep delay in seconds between telemetry POSTs (default: matched to scenario step interval: 1.9s for Scen 1-4, 2.0s for Scen 5-6)",
     )
     parser.add_argument(
         "--fast",
@@ -681,7 +693,7 @@ def main() -> None:
         print("\nTip: Run with --list to see scenarios or --check-preconditions to inspect the environment.")
         return
 
-    interval = 0.05 if args.fast else args.playback_interval
+    playback_interval = 0.05 if args.fast else args.playback_interval
 
     if args.scenario.lower() == "all":
         print("\n>>> Preparing complete 6-scenario demonstration run...")
@@ -690,7 +702,9 @@ def main() -> None:
             sys.exit(1)
 
         for s_id in range(1, 7):
-            success = run_scenario(SCENARIOS[s_id], args.backend_url, interval, args.dry_run)
+            spec = SCENARIOS[s_id]
+            interval = playback_interval if playback_interval is not None else spec.step_seconds
+            success = run_scenario(spec, args.backend_url, interval, args.dry_run)
             if not success:
                 print(f"\n[ABORT] Scenario {s_id} encountered an error. Stopping sequence.")
                 sys.exit(1)
@@ -706,7 +720,9 @@ def main() -> None:
             print(f"[Error] Invalid scenario '{args.scenario}'. Choose 1-6 or 'all'.")
             sys.exit(1)
 
-        success = run_scenario(SCENARIOS[s_num], args.backend_url, interval, args.dry_run)
+        spec = SCENARIOS[s_num]
+        interval = playback_interval if playback_interval is not None else spec.step_seconds
+        success = run_scenario(spec, args.backend_url, interval, args.dry_run)
         sys.exit(0 if success else 1)
 
 

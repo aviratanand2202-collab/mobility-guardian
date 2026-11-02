@@ -127,69 +127,43 @@ async def _evaluate_loop_lifecycle_inner(
             state_row.consecutive_non_looping = 0
             state_row.last_pattern = loop_pattern
 
-            if not state_row.active_alert_id:
-                # Brand new persistent loop alert session
-                new_alert_id = uuid4().hex
-                new_alert_row = AlertRecordRow(
-                    alert_id=new_alert_id,
-                    user_id=user_id,
-                    grid_cell_id=grid_cell_id,
-                    timestamp=timestamp,
-                    alert_tier=target_tier,
-                    status=AlertStatus.PENDING.value,
-                )
-                session.add(new_alert_row)
-                state_row.active_alert_id = new_alert_id
-                state_row.alert_tier = target_tier
-                state_row.updated_at = datetime.now(timezone.utc)
-                await session.commit()
+            if is_inside_safe_zone:
+                # Safe-Zone Policy: Looping inside designated safe area (e.g. garden walk)
+                # is deemed benign everyday living and suppressed from alert generation.
+                # If an active alert existed previously, auto-resolve it.
+                if state_row.active_alert_id:
+                    alert_res = await session.execute(
+                        select(AlertRecordRow).where(
+                            AlertRecordRow.alert_id == state_row.active_alert_id
+                        )
+                    )
+                    existing_alert = alert_res.scalar_one_or_none()
+                    if existing_alert and existing_alert.status == AlertStatus.PENDING.value:
+                        existing_alert.status = AlertStatus.AUTO_RESOLVED.value
+                        existing_alert.timestamp = timestamp
+                        state_row.updated_at = datetime.now(timezone.utc)
+                        await session.commit()
 
-                rec = AlertRecord(
-                    alert_id=new_alert_row.alert_id,
-                    user_id=new_alert_row.user_id,
-                    grid_cell_id=new_alert_row.grid_cell_id,
-                    timestamp=new_alert_row.timestamp,
-                    alert_tier=new_alert_row.alert_tier,
-                    status=AlertStatus.PENDING,
-                )
-                await push_alert_update(user_id, rec.model_dump(mode="json"))
+                        resolved_rec = AlertRecord(
+                            alert_id=existing_alert.alert_id,
+                            user_id=existing_alert.user_id,
+                            grid_cell_id=existing_alert.grid_cell_id,
+                            timestamp=existing_alert.timestamp,
+                            alert_tier=existing_alert.alert_tier,
+                            status=AlertStatus.AUTO_RESOLVED,
+                            zone_id=getattr(existing_alert, "zone_id", "loop_detection"),
+                        )
+                        await push_alert_update(user_id, resolved_rec.model_dump(mode="json"))
 
-                active_alert_id = new_alert_id
-                action = "ALERT_TRIGGERED"
-                message = f"Persistent looping alert triggered (Tier {target_tier})."
+                    state_row.active_alert_id = None
+                    active_alert_id = None
+
+                action = "LOOP_SUPPRESSED"
+                message = "Repetitive looping detected but suppressed inside designated safe zone."
             else:
-                # Deduplication: update existing active alert session
-                alert_res = await session.execute(
-                    select(AlertRecordRow).where(
-                        AlertRecordRow.alert_id == state_row.active_alert_id
-                    )
-                )
-                existing_alert = alert_res.scalar_one_or_none()
-                if existing_alert and existing_alert.status == AlertStatus.PENDING.value:
-                    existing_alert.grid_cell_id = grid_cell_id
-                    existing_alert.timestamp = timestamp
-                    # Escalate alert tier if physiological corroboration newly detected
-                    if target_tier > existing_alert.alert_tier:
-                        existing_alert.alert_tier = target_tier
-                        state_row.alert_tier = target_tier
-
-                    state_row.updated_at = datetime.now(timezone.utc)
-                    await session.commit()
-
-                    rec = AlertRecord(
-                        alert_id=existing_alert.alert_id,
-                        user_id=existing_alert.user_id,
-                        grid_cell_id=existing_alert.grid_cell_id,
-                        timestamp=existing_alert.timestamp,
-                        alert_tier=existing_alert.alert_tier,
-                        status=AlertStatus.PENDING,
-                    )
-                    await push_alert_update(user_id, rec.model_dump(mode="json"))
-
-                    action = "ALERT_UPDATED"
-                    message = f"Persistent looping alert updated across grid cell {grid_cell_id}."
-                else:
-                    # Alert was previously closed externally; start fresh session
+                # Outside safe zone: manage active alert session with zone_id="loop_detection"
+                if not state_row.active_alert_id:
+                    # Brand new persistent loop alert session
                     new_alert_id = uuid4().hex
                     new_alert_row = AlertRecordRow(
                         alert_id=new_alert_id,
@@ -198,6 +172,7 @@ async def _evaluate_loop_lifecycle_inner(
                         timestamp=timestamp,
                         alert_tier=target_tier,
                         status=AlertStatus.PENDING.value,
+                        zone_id="loop_detection",
                     )
                     session.add(new_alert_row)
                     state_row.active_alert_id = new_alert_id
@@ -212,12 +187,80 @@ async def _evaluate_loop_lifecycle_inner(
                         timestamp=new_alert_row.timestamp,
                         alert_tier=new_alert_row.alert_tier,
                         status=AlertStatus.PENDING,
+                        zone_id=new_alert_row.zone_id,
                     )
                     await push_alert_update(user_id, rec.model_dump(mode="json"))
 
                     active_alert_id = new_alert_id
                     action = "ALERT_TRIGGERED"
-                    message = f"New persistent looping alert triggered (Tier {target_tier})."
+                    message = f"Persistent looping alert triggered (Tier {target_tier})."
+                else:
+                    # Deduplication: update existing active alert session
+                    alert_res = await session.execute(
+                        select(AlertRecordRow).where(
+                            AlertRecordRow.alert_id == state_row.active_alert_id
+                        )
+                    )
+                    existing_alert = alert_res.scalar_one_or_none()
+                    if existing_alert and existing_alert.status == AlertStatus.PENDING.value:
+                        existing_alert.grid_cell_id = grid_cell_id
+                        existing_alert.timestamp = timestamp
+                        # Ensure zone_id is explicitly tagged as loop_detection
+                        if not getattr(existing_alert, "zone_id", None):
+                            existing_alert.zone_id = "loop_detection"
+                        # Escalate alert tier if physiological corroboration newly detected
+                        if target_tier > existing_alert.alert_tier:
+                            existing_alert.alert_tier = target_tier
+                            state_row.alert_tier = target_tier
+
+                        state_row.updated_at = datetime.now(timezone.utc)
+                        await session.commit()
+
+                        rec = AlertRecord(
+                            alert_id=existing_alert.alert_id,
+                            user_id=existing_alert.user_id,
+                            grid_cell_id=existing_alert.grid_cell_id,
+                            timestamp=existing_alert.timestamp,
+                            alert_tier=existing_alert.alert_tier,
+                            status=AlertStatus.PENDING,
+                            zone_id=existing_alert.zone_id,
+                        )
+                        await push_alert_update(user_id, rec.model_dump(mode="json"))
+
+                        action = "ALERT_UPDATED"
+                        message = f"Persistent looping alert updated across grid cell {grid_cell_id}."
+                    else:
+                        # Alert was previously closed externally; start fresh session
+                        new_alert_id = uuid4().hex
+                        new_alert_row = AlertRecordRow(
+                            alert_id=new_alert_id,
+                            user_id=user_id,
+                            grid_cell_id=grid_cell_id,
+                            timestamp=timestamp,
+                            alert_tier=target_tier,
+                            status=AlertStatus.PENDING.value,
+                            zone_id="loop_detection",
+                        )
+                        session.add(new_alert_row)
+                        state_row.active_alert_id = new_alert_id
+                        state_row.alert_tier = target_tier
+                        state_row.updated_at = datetime.now(timezone.utc)
+                        await session.commit()
+
+                        rec = AlertRecord(
+                            alert_id=new_alert_row.alert_id,
+                            user_id=new_alert_row.user_id,
+                            grid_cell_id=new_alert_row.grid_cell_id,
+                            timestamp=new_alert_row.timestamp,
+                            alert_tier=new_alert_row.alert_tier,
+                            status=AlertStatus.PENDING,
+                            zone_id=new_alert_row.zone_id,
+                        )
+                        await push_alert_update(user_id, rec.model_dump(mode="json"))
+
+                        active_alert_id = new_alert_id
+                        action = "ALERT_TRIGGERED"
+                        message = f"New persistent looping alert triggered (Tier {target_tier})."
 
         # 3. Case: Movement is NOT looping
         else:

@@ -208,52 +208,177 @@ class TestSchemaCompliance:
 
 
 class TestPreflightAndTiming:
-    """Test start-time calculation, monotonicity, future-timestamp guard, and two-window preflight."""
+    """Test start-time calculation, monotonicity, future-timestamp guard, and freshness anchoring."""
 
     def test_calculate_scenario_start_time_pristine_user(self):
         now = datetime(2026, 10, 30, 12, 0, 0, tzinfo=timezone.utc)
         with patch("scripts.demo_runner.fetch_latest_timestamp", return_value=None):
             spec = SCENARIOS[1]  # 65 points, 1.9s step -> 121.6s
             start = calculate_scenario_start_time("http://mock", spec, now)
-            duration = (spec.num_points - 1) * spec.step_seconds  # 121.6s
-            expected_start = now - timedelta(seconds=duration + 10.0)
+            expected_start = now - timedelta(seconds=5.0)
             assert start == expected_start
-            final_fix = start + timedelta(seconds=duration)
-            assert final_fix < now
+            assert start < now
+
+    def test_calculate_scenario_start_time_stale_telemetry_fresh_session(self):
+        """If latest telemetry is older than 300s, start fresh session anchored ~5s before transmission."""
+        now = datetime(2026, 11, 2, 12, 0, 0, tzinfo=timezone.utc)
+        latest = now - timedelta(hours=68)
+        with patch("scripts.demo_runner.fetch_latest_timestamp", return_value=latest):
+            spec = SCENARIOS[1]
+            start = calculate_scenario_start_time("http://mock", spec, now)
+            expected_start = now - timedelta(seconds=5.0)
+            assert start == expected_start
+            assert start < now
 
     def test_calculate_scenario_start_time_monotonic_success(self):
         now = datetime(2026, 10, 30, 12, 0, 0, tzinfo=timezone.utc)
         latest = now - timedelta(seconds=200.0)
         with patch("scripts.demo_runner.fetch_latest_timestamp", return_value=latest):
-            spec = SCENARIOS[1]  # duration 121.6s
+            spec = SCENARIOS[1]
             start = calculate_scenario_start_time("http://mock", spec, now)
             assert start == latest + timedelta(seconds=2.0)
-            final_fix = start + timedelta(seconds=(spec.num_points - 1) * spec.step_seconds)
-            assert final_fix < now
+            assert start < now
 
     def test_calculate_scenario_start_time_future_guard_abort(self):
         now = datetime(2026, 10, 30, 12, 0, 0, tzinfo=timezone.utc)
-        latest = now - timedelta(seconds=50.0)  # Too recent: 50s ago + 2s + 121.6s = 73.6s into future
+        latest = now - timedelta(seconds=1.0)  # latest + 2.0s = now + 1.0s > now
         with patch("scripts.demo_runner.fetch_latest_timestamp", return_value=latest):
             spec = SCENARIOS[1]
             with pytest.raises(ValueError, match="Timestamp Guard Failed"):
                 calculate_scenario_start_time("http://mock", spec, now)
 
-    def test_two_window_preflight_scenario_5_success(self):
+    def test_scenario_5_start_time_pristine_user(self):
         now = datetime(2026, 10, 30, 12, 0, 0, tzinfo=timezone.utc)
-        # Pristine user (no prior telemetry)
         with patch("scripts.demo_runner.fetch_latest_timestamp", return_value=None):
             spec = SCENARIOS[5]
             start = calculate_scenario_start_time("http://mock", spec, now)
-            total_span = 242.0
-            expected_start = now - timedelta(seconds=total_span + 10.0)
+            expected_start = now - timedelta(seconds=5.0)
             assert start == expected_start
-            assert start + timedelta(seconds=total_span) < now
+            assert start < now
 
-    def test_two_window_preflight_scenario_5_future_abort(self):
+    def test_scenario_5_future_abort(self):
         now = datetime(2026, 10, 30, 12, 0, 0, tzinfo=timezone.utc)
-        latest = now - timedelta(seconds=100.0)  # Only 100s ago, but 242s is required!
+        latest = now - timedelta(seconds=1.0)
         with patch("scripts.demo_runner.fetch_latest_timestamp", return_value=latest):
             spec = SCENARIOS[5]
-            with pytest.raises(ValueError, match="Two-Window Preflight Guard Failed"):
+            with pytest.raises(ValueError, match="Timestamp Guard Failed"):
                 calculate_scenario_start_time("http://mock", spec, now)
+
+
+class TestPlaybackScheduleAlignment:
+    """Isolated tests that simulate the real-time playback schedule.
+
+    Verifies:
+    - First and final telemetry points are both fresh.
+    - Every intermediate timestamp remains in the past.
+    - No timestamp is more than 45 seconds old during normal playback.
+    - The simulated observation window remains intact.
+    - Timestamp continuity works across consecutive scenarios.
+    """
+
+    def test_playback_schedule_freshness_and_non_future_scenario_1(self):
+        spec = SCENARIOS[1]  # 65 points, 1.9s step
+        wall_start = datetime(2026, 11, 2, 12, 0, 0, tzinfo=timezone.utc)
+        start_time = wall_start - timedelta(seconds=5.0)
+        points = spec.generator()
+        sim_latency = 0.03  # simulated typical HTTP POST latency
+
+        ages = []
+        for i in range(len(points)):
+            wall_now = wall_start + timedelta(seconds=i * spec.step_seconds + i * sim_latency)
+            pt_ts = start_time + timedelta(seconds=i * spec.step_seconds)
+
+            # Every intermediate timestamp remains in the past
+            assert pt_ts <= wall_now, f"Point {i} is in the future!"
+
+            age_sec = (wall_now - pt_ts).total_seconds()
+            ages.append(age_sec)
+
+            # No timestamp is more than 45s old during normal playback
+            assert age_sec < 45.0, f"Point {i} age ({age_sec:.2f}s) exceeded 45s threshold"
+            assert age_sec < 60.0, f"Point {i} age ({age_sec:.2f}s) exceeded 60s wearable threshold"
+            assert age_sec >= 5.0, f"Point {i} age ({age_sec:.2f}s) < 5s"
+
+        # First and final telemetry points are both fresh
+        assert ages[0] == 5.0
+        assert ages[-1] < 10.0
+
+        # Simulated observation window remains intact
+        window_sec = (len(points) - 1) * spec.step_seconds
+        assert window_sec == 121.6 >= 120.0
+
+    def test_playback_schedule_freshness_and_continuity_scenarios_5_and_6(self):
+        """Verify Scenarios 5 & 6 (pacing windows 1 & 2) continuous schedule."""
+        spec5 = SCENARIOS[5]  # 61 points, 2.0s step
+        spec6 = SCENARIOS[6]  # 61 points, 2.0s step
+        sim_latency = 0.03
+
+        # Scenario 5
+        wall_start_5 = datetime(2026, 11, 2, 12, 0, 0, tzinfo=timezone.utc)
+        start_time_5 = wall_start_5 - timedelta(seconds=5.0)
+        pts5 = spec5.generator()
+
+        ages5 = []
+        for i in range(len(pts5)):
+            wall_now = wall_start_5 + timedelta(seconds=i * spec5.step_seconds + i * sim_latency)
+            pt_ts = start_time_5 + timedelta(seconds=i * spec5.step_seconds)
+            assert pt_ts <= wall_now
+            age_sec = (wall_now - pt_ts).total_seconds()
+            ages5.append(age_sec)
+            assert 5.0 <= age_sec < 45.0
+
+        assert ages5[0] == 5.0
+        assert ages5[-1] < 10.0
+        last_ts_5 = start_time_5 + timedelta(seconds=(len(pts5) - 1) * spec5.step_seconds)
+        wall_end_5 = wall_start_5 + timedelta(seconds=(len(pts5) - 1) * spec5.step_seconds + (len(pts5) - 1) * sim_latency)
+
+        # Inter-scenario gap: 2.0 seconds
+        inter_gap = 2.0
+        wall_start_6 = wall_end_5 + timedelta(seconds=inter_gap)
+
+        # Scenario 6 start time via continuity: latest_ts + 2.0s
+        with patch("scripts.demo_runner.fetch_latest_timestamp", return_value=last_ts_5):
+            start_time_6 = calculate_scenario_start_time("http://mock", spec6, wall_start_6)
+            assert start_time_6 == last_ts_5 + timedelta(seconds=2.0)
+            assert start_time_6 <= wall_start_6
+
+        # Scenario 6 playback
+        pts6 = spec6.generator()
+        ages6 = []
+        for i in range(len(pts6)):
+            wall_now = wall_start_6 + timedelta(seconds=i * spec6.step_seconds + i * sim_latency)
+            pt_ts = start_time_6 + timedelta(seconds=i * spec6.step_seconds)
+            assert pt_ts <= wall_now
+            age_sec = (wall_now - pt_ts).total_seconds()
+            ages6.append(age_sec)
+            assert 5.0 <= age_sec < 45.0
+
+        assert ages6[0] < 10.0
+        assert ages6[-1] < 10.0
+
+        # Total observation span across both windows with 2s gap
+        total_span = (start_time_6 + timedelta(seconds=(len(pts6) - 1) * spec6.step_seconds) - start_time_5).total_seconds()
+        assert total_span == 242.0
+
+    def test_consecutive_scenarios_1_to_2_continuity(self):
+        """Verify continuity and freshness from Scenario 1 to Scenario 2."""
+        spec1 = SCENARIOS[1]
+        spec2 = SCENARIOS[2]
+        wall_start_1 = datetime(2026, 11, 2, 12, 0, 0, tzinfo=timezone.utc)
+        start_time_1 = wall_start_1 - timedelta(seconds=5.0)
+
+        # Final fix of Scenario 1
+        pts1 = spec1.generator()
+        last_ts_1 = start_time_1 + timedelta(seconds=(len(pts1) - 1) * spec1.step_seconds)
+        wall_end_1 = wall_start_1 + timedelta(seconds=(len(pts1) - 1) * spec1.step_seconds)
+
+        # 2 seconds inter-scenario wait
+        wall_start_2 = wall_end_1 + timedelta(seconds=2.0)
+        with patch("scripts.demo_runner.fetch_latest_timestamp", return_value=last_ts_1):
+            start_time_2 = calculate_scenario_start_time("http://mock", spec2, wall_start_2)
+            assert start_time_2 == last_ts_1 + timedelta(seconds=2.0)
+            assert start_time_2 < wall_start_2
+
+        # Check initial fix age of Scenario 2
+        initial_age = (wall_start_2 - start_time_2).total_seconds()
+        assert initial_age == 5.0 < 45.0

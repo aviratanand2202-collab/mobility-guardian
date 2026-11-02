@@ -87,21 +87,13 @@ def compute_risk(
     """
     Deterministic mock risk engine.
 
-    Derives risk from PDR state during degraded signal, or from a deterministic
-    speed + pseudo-random tortuosity heuristic during valid signal. Applies
-    sensitivity multiplier from the cell dismissal quarantine state machine
-    to suppress risk score in previously-dismissed cells.
+    Derives risk from PDR state during degraded signal, or from physical movement
+    velocity and GPS horizontal accuracy during valid signal. Continuous across
+    time with zero epoch discontinuities. Applies sensitivity multiplier from
+    the cell dismissal quarantine state machine to suppress risk score in
+    previously-dismissed cells.
     """
     ts_utc = _normalize_utc(telemetry.timestamp)
-
-    # 2-minute non-overlapping window epoch calculated strictly in UTC
-    epoch_seconds = int(ts_utc.timestamp())
-    window_epoch = epoch_seconds // 120
-
-    # Deterministic pseudo-random seed from (user_id, window_epoch)
-    seed_input = f"{telemetry.user_id}:{window_epoch}".encode("utf-8")
-    seed_hash = hashlib.sha256(seed_input).digest()
-    pseudo_rand = int.from_bytes(seed_hash[:4], "big") / 0xFFFFFFFF  # in [0.0, 1.0)
 
     pdr_val = None
     if pdr_tier is not None:
@@ -122,15 +114,31 @@ def compute_risk(
         pdr_tier_str = pdr_val
 
     # Branch B: VALID signal
-    # Heuristic based on speed + synthetic tortuosity from the deterministic seed
+    # Deterministic operational risk scoring based on physical movement velocity
+    # and GPS sensor horizontal accuracy. Continuous across time with zero epoch discontinuities.
     else:
         pdr_tier_str = None
         speed = max(0.0, float(telemetry.sensor_metrics.speed_mps))
-        # Speed contribution up to 60 points (5.0 m/s reaches 60.0)
-        speed_comp = min(60.0, speed * 12.0)
-        # Tortuosity contribution up to 40 points
-        tortuosity_comp = pseudo_rand * 40.0
-        raw_score = min(100.0, max(0.0, speed_comp + tortuosity_comp))
+        accuracy_m = max(0.0, float(telemetry.sensor_metrics.horizontal_accuracy_m))
+
+        # 1. Base locomotion score:
+        # - Stationary / slow walking (0.0 - 2.5 m/s): scales from baseline 10.0 to 30.0 (strictly QUIESCENT <= 34.0)
+        # - High-speed transit / rapid excursion (> 2.5 m/s): scales above 30.0 towards NORMAL_TRANSIT (35-64)
+        #   and SUSPICIOUS (65-84) for vehicular/sprint velocities.
+        if speed <= 2.5:
+            speed_comp = 10.0 + (speed * 8.0)
+        else:
+            speed_comp = min(65.0, 30.0 + (speed - 2.5) * 10.0)
+
+        # 2. GPS dispersion / uncertainty adjustment:
+        # Clean GPS (<= 5.0m accuracy error) adds 0.0 penalty.
+        # Degraded accuracy (> 5.0m) adds uncertainty points up to 15.0 max.
+        if accuracy_m > 5.0:
+            acc_comp = min(15.0, (accuracy_m - 5.0) * 0.5)
+        else:
+            acc_comp = 0.0
+
+        raw_score = min(100.0, max(0.0, speed_comp + acc_comp))
 
     # Apply sensitivity suppression multiplier (floored at 0.70 inside CellDismissalState)
     multiplier = (
@@ -166,8 +174,9 @@ def compute_risk(
     )
 
     # Kinematic features mock matching /shared/schema.json
+    speed_for_feat = max(0.0, float(telemetry.sensor_metrics.speed_mps))
     kinematic_features = KinematicFeatures(
-        tortuosity_index=round(1.0 + pseudo_rand * 2.0, 2),
+        tortuosity_index=round(1.0 + min(2.0, speed_for_feat / 2.0), 2),
         entropy_value=round(0.1 + (risk_score / 100.0) * 0.9, 2),
         distance_from_anchor_m=150.0,
         step_speed_variance=round(0.05 + (risk_score / 250.0), 3),
