@@ -820,6 +820,7 @@ export default function App() {
                 alertMap.set(existing.alert_id, {
                   ...(existing.sensitivity_multiplier != null ? { sensitivity_multiplier: existing.sensitivity_multiplier } : {}),
                   ...(existing.dismissal_count != null ? { dismissal_count: existing.dismissal_count } : {}),
+                  ...(persisted.status === 'ESCALATED' && Array.isArray(existing.escalated_to) ? { escalated_to: existing.escalated_to } : {}),
                   ...persisted,
                 })
               }

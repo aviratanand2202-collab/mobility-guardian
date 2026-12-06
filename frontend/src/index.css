@@ -7139,3 +7139,98 @@ button.caregiver-status-pill.pill-consent-required:hover {
   padding-top: 6px;
   font-style: italic;
 }
+
+/* Module B: Alert lifecycle actions, filter tabs, and SOS trigger */
+.alert-header-title-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.alert-header-actions-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.alert-filter-tabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  background: rgba(15, 23, 42, 0.06);
+  border-radius: 8px;
+  padding: 2px;
+}
+
+.alert-filter-tab {
+  border: none;
+  background: transparent;
+  color: inherit;
+  font-size: 11.5px;
+  font-weight: 600;
+  padding: 4px 10px;
+  border-radius: 6px;
+  cursor: pointer;
+}
+
+.alert-filter-tab.active {
+  background: #0b3323;
+  color: #ffffff;
+}
+
+.btn-sos-trigger {
+  border: 1px solid #b91c1c;
+  background: #dc2626;
+  color: #ffffff;
+  font-size: 12px;
+  font-weight: 700;
+  padding: 6px 12px;
+  border-radius: 8px;
+  cursor: pointer;
+}
+
+.btn-sos-trigger:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.alert-action-buttons-group {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  justify-content: flex-end;
+}
+
+.alert-secondary-btn {
+  border: 1px solid #cbd5e1;
+  background: #f8fafc;
+  color: #1e293b;
+  border-radius: 8px;
+  padding: 7px 12px;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.alert-escalate-btn {
+  border: 1px solid #b91c1c;
+  background: #fef2f2;
+  color: #b91c1c;
+  border-radius: 8px;
+  padding: 7px 12px;
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.alert-status-pill.pill-acknowledged {
+  background-color: rgba(59, 130, 246, 0.16);
+  color: #1d4ed8;
+}
+
+.alert-status-pill.pill-escalated {
+  background-color: rgba(220, 38, 38, 0.16);
+  color: #b91c1c;
+}

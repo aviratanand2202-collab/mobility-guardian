@@ -25,8 +25,11 @@ export default function AlertPanel({
 }) {
   const [now, setNow] = useState(Date.now())
   const [dismissingIds, setDismissingIds] = useState(new Set())
+  const [acknowledgingIds, setAcknowledgingIds] = useState(new Set())
+  const [escalatingIds, setEscalatingIds] = useState(new Set())
   const [dismissErrors, setDismissErrors] = useState({})
   const [recalibrationPrompt, setRecalibrationPrompt] = useState(null)
+  const [statusFilter, setStatusFilter] = useState('all')
 
   // Update relative timestamps every second
   useEffect(() => {
@@ -34,9 +37,106 @@ export default function AlertPanel({
     return () => clearInterval(interval)
   }, [])
 
+  const isActionBusy = (alertId) =>
+    acknowledgingIds.has(alertId) || escalatingIds.has(alertId) || dismissingIds.has(alertId)
+
+  const handleAcknowledge = async (alert) => {
+    const alertId = alert.alert_id
+    if (!alertId || isActionBusy(alertId)) return
+    setDismissErrors((prev) => {
+      const next = { ...prev }
+      delete next[alertId]
+      return next
+    })
+    const previousStatus = alert.status
+    setAcknowledgingIds((prev) => new Set(prev).add(alertId))
+    if (onAlertUpdate) {
+      onAlertUpdate(alertId, { status: 'ACKNOWLEDGED', isOptimistic: true })
+    }
+    try {
+      const res = await fetch(`/api/alerts/${alertId}/acknowledge`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+      })
+      const data = await res.json().catch(() => ({}))
+      if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}: ${res.statusText}`)
+      if (onAlertUpdate) {
+        onAlertUpdate(alertId, {
+          status: data.alert?.status || 'ACKNOWLEDGED',
+          acknowledged_at: data.acknowledged_at ?? data.alert?.acknowledged_at ?? null,
+          acknowledged_by: data.acknowledged_by ?? data.alert?.acknowledged_by ?? null,
+          isOptimistic: false,
+        })
+      }
+    } catch (err) {
+      if (onAlertUpdate) {
+        onAlertUpdate(alertId, { status: previousStatus, isOptimistic: false })
+      }
+      setDismissErrors((prev) => ({
+        ...prev,
+        [alertId]: `Acknowledge failed (${err.message}). State reverted to ${previousStatus}.`,
+      }))
+    } finally {
+      setAcknowledgingIds((prev) => {
+        const next = new Set(prev)
+        next.delete(alertId)
+        return next
+      })
+    }
+  }
+
+  const handleEscalate = async (alert) => {
+    const alertId = alert.alert_id
+    if (!alertId || isActionBusy(alertId)) return
+    setDismissErrors((prev) => {
+      const next = { ...prev }
+      delete next[alertId]
+      return next
+    })
+    const previousStatus = alert.status
+    const previousTier = alert.alert_tier
+    setEscalatingIds((prev) => new Set(prev).add(alertId))
+    if (onAlertUpdate) {
+      onAlertUpdate(alertId, { status: 'ESCALATED', alert_tier: 3, isOptimistic: true })
+    }
+    try {
+      const res = await fetch(`/api/alerts/${alertId}/escalate`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      })
+      const data = await res.json().catch(() => ({}))
+      if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}: ${res.statusText}`)
+      if (onAlertUpdate) {
+        onAlertUpdate(alertId, {
+          status: data.alert?.status || 'ESCALATED',
+          alert_tier: data.alert?.alert_tier || 3,
+          escalated_at: data.escalated_at ?? data.alert?.escalated_at ?? null,
+          escalated_by: data.escalated_by ?? data.alert?.escalated_by ?? null,
+          escalated_to: Array.isArray(data.escalated_to) ? data.escalated_to : [],
+          isOptimistic: false,
+        })
+      }
+    } catch (err) {
+      if (onAlertUpdate) {
+        onAlertUpdate(alertId, { status: previousStatus, alert_tier: previousTier, isOptimistic: false })
+      }
+      setDismissErrors((prev) => ({
+        ...prev,
+        [alertId]: `Escalation failed (${err.message}). State reverted to ${previousStatus}.`,
+      }))
+    } finally {
+      setEscalatingIds((prev) => {
+        const next = new Set(prev)
+        next.delete(alertId)
+        return next
+      })
+    }
+  }
+
   const handleDismiss = async (alert) => {
     const alertId = alert.alert_id
-    if (!alertId || dismissingIds.has(alertId)) return
+    if (!alertId || isActionBusy(alertId)) return
 
     // Clear previous error for this alert
     setDismissErrors((prev) => {
@@ -66,11 +166,10 @@ export default function AlertPanel({
         headers: { 'Content-Type': 'application/json' },
       })
 
+      const data = await res.json().catch(() => ({}))
       if (!res.ok) {
-        throw new Error(`HTTP ${res.status}: ${res.statusText}`)
+        throw new Error(data.detail || `HTTP ${res.status}: ${res.statusText}`)
       }
-
-      const data = await res.json()
 
       // Case A: 4th dismissal requiring formal recalibration
       if (data.status === 'recalibration_required') {
@@ -132,14 +231,45 @@ export default function AlertPanel({
   }
 
   const safeAlerts = Array.isArray(alerts) ? alerts : []
+  const filteredAlerts =
+    statusFilter === 'active'
+      ? safeAlerts.filter((a) => a.status === 'PENDING' || a.status === 'ACKNOWLEDGED' || a.status === 'ESCALATED')
+      : statusFilter === 'history'
+      ? safeAlerts.filter((a) => a.status === 'DISMISSED_SAFE' || a.status === 'AUTO_RESOLVED')
+      : safeAlerts
 
   return (
     <div className="panel alert-panel-container" role="region" aria-label="Active Alerts">
       <div className="panel-header">
-        <h2 className="panel-title">Active Alerts &amp; Safety Events</h2>
-        <span className="badge-count">
-          {safeAlerts.length} alert{safeAlerts.length === 1 ? '' : 's'}
-        </span>
+        <div className="alert-header-title-row">
+          <h2 className="panel-title">Active Alerts &amp; Safety Events</h2>
+          <span className="badge-count">
+            {safeAlerts.length} alert{safeAlerts.length === 1 ? '' : 's'}
+          </span>
+        </div>
+        <div className="alert-filter-tabs" role="tablist" aria-label="Filter safety events">
+          <button
+            type="button"
+            className={`alert-filter-tab ${statusFilter === 'all' ? 'active' : ''}`}
+            onClick={() => setStatusFilter('all')}
+          >
+            All
+          </button>
+          <button
+            type="button"
+            className={`alert-filter-tab ${statusFilter === 'active' ? 'active' : ''}`}
+            onClick={() => setStatusFilter('active')}
+          >
+            Active
+          </button>
+          <button
+            type="button"
+            className={`alert-filter-tab ${statusFilter === 'history' ? 'active' : ''}`}
+            onClick={() => setStatusFilter('history')}
+          >
+            History
+          </button>
+        </div>
       </div>
 
       {/* Recalibration Prompt Banner (4th dismissal flow) */}
@@ -197,28 +327,45 @@ export default function AlertPanel({
       {/* Alerts list */}
       {safeAlerts.length > 0 && (
         <div className="alerts-list">
-          {safeAlerts.map((alert) => {
+          {filteredAlerts.length === 0 ? (
+            <div className="empty-state">No alerts match the selected filter.</div>
+          ) : filteredAlerts.map((alert) => {
             const isDismissing = dismissingIds.has(alert.alert_id)
+            const isAcknowledging = acknowledgingIds.has(alert.alert_id)
+            const isEscalating = escalatingIds.has(alert.alert_id)
+            const isBusy = isDismissing || isAcknowledging || isEscalating
             const isRecalibrating = recalibrationPrompt?.alertId === alert.alert_id
             const errorMsg = dismissErrors[alert.alert_id]
             const isPending = alert.status === 'PENDING'
+            const isAcknowledged = alert.status === 'ACKNOWLEDGED'
+            const isEscalated = alert.status === 'ESCALATED'
+            const isActionable = isPending || isAcknowledged || isEscalated
             const isDismissed = alert.status === 'DISMISSED_SAFE'
             const isAutoResolved = alert.status === 'AUTO_RESOLVED'
+            const isSos = alert.zone_id === 'sos_emergency'
             const isGroupSeparation = alert.zone_id === 'group_separation'
             const isLoop = alert.zone_id === 'loop_detection'
             const isBehavioral = alert.zone_id === 'behavioral_escalation'
+            const isGpsDegradation = alert.zone_id === 'gps_degradation'
+            const isTelemetrySilence = alert.zone_id === 'telemetry_silence'
             const isSafeZoneDeparture = Boolean(alert.zone_id && alert.zone_id.startsWith('zone_'))
             const matchedZone = isSafeZoneDeparture
               ? safeZones.find((z) => z.zone_id === alert.zone_id)
               : null
             const zoneName = matchedZone?.name || 'Home Safe Zone'
 
-            const alertTitle = isGroupSeparation
+            const alertTitle = isSos
+              ? '🆘 Emergency SOS Triggered'
+              : isGroupSeparation
               ? '👥 Group Separation Alert'
               : isLoop
               ? '🔄 Repetitive Looping Outlier'
               : isBehavioral
               ? '⚠️ Behavioral Trajectory Escalation'
+              : isGpsDegradation
+              ? '🛰️ Prolonged GPS Signal Loss / Blind Spot'
+              : isTelemetrySilence
+              ? '📡 Telemetry Signal Lost (Monitoring Interrupted)'
               : isSafeZoneDeparture
               ? `🛡️ Safe Zone Departure (${zoneName})`
               : '📍 Spatial Boundary Deviation'
@@ -311,6 +458,12 @@ export default function AlertPanel({
                     )
                   })()}
 
+                  {isEscalated && Array.isArray(alert.escalated_to) && alert.escalated_to.length > 0 && (
+                    <div className="suppression-pill" style={{ backgroundColor: 'rgba(220, 38, 38, 0.08)', borderColor: 'rgba(220, 38, 38, 0.3)', color: '#b91c1c' }}>
+                      📣 Escalated to: {alert.escalated_to.map((t) => t.display_name || t.caregiver_id).join(', ')}
+                    </div>
+                  )}
+
                   {errorMsg && (
                     <div className="alert-error-banner">
                       {errorMsg}
@@ -319,21 +472,53 @@ export default function AlertPanel({
                 </div>
 
                 <div className="alert-card-footer">
-                  {isPending ? (
-                    <button
-                      className="btn btn-primary btn-sm"
-                      disabled={isDismissing || isRecalibrating}
-                      onClick={() => handleDismiss(alert)}
-                    >
-                      {isDismissing
-                        ? 'Updating Suppression...'
-                        : isRecalibrating
-                        ? 'Recalibration Pending'
-                        : 'Mark User Safe'}
-                    </button>
+                  {isActionable ? (
+                    <div className="alert-action-buttons-group">
+                      {isPending && (
+                        <button
+                          className="btn btn-secondary btn-sm"
+                          disabled={isBusy}
+                          onClick={() => handleAcknowledge(alert)}
+                        >
+                          {isAcknowledging ? 'Acknowledging...' : 'Acknowledge'}
+                        </button>
+                      )}
+                      {(isPending || isAcknowledged) && (
+                        <button
+                          className="btn btn-sm alert-escalate-btn"
+                          disabled={isBusy}
+                          onClick={() => handleEscalate(alert)}
+                        >
+                          {isEscalating ? 'Escalating...' : 'Escalate'}
+                        </button>
+                      )}
+                      <button
+                        className="btn btn-primary btn-sm"
+                        disabled={isBusy || isRecalibrating}
+                        onClick={() => handleDismiss(alert)}
+                      >
+                        {isDismissing
+                          ? 'Updating Suppression...'
+                          : isRecalibrating
+                          ? 'Recalibration Pending'
+                          : 'Mark User Safe'}
+                      </button>
+                    </div>
                   ) : isAutoResolved ? (
                     <span className="dismissed-label" style={{ color: '#059669' }}>
-                      ✓ Auto-Resolved (Group Reunited)
+                      {isGroupSeparation
+                        ? '✓ Auto-Resolved (Group Reunited)'
+                        : isLoop
+                        ? '✓ Auto-Resolved (Looping Resolved)'
+                        : isBehavioral
+                        ? '✓ Auto-Resolved (Movement Normalized)'
+                        : isGpsDegradation
+                        ? '✓ Auto-Resolved (Clear GPS Restored)'
+                        : isTelemetrySilence
+                        ? '✓ Auto-Resolved (Live Telemetry Resumed)'
+                        : isSafeZoneDeparture
+                        ? '✓ Auto-Resolved (Safe Zone Re-entered)'
+                        : '✓ Auto-Resolved'}
                     </span>
                   ) : isDismissed ? (
                     <span className="dismissed-label">

@@ -354,6 +354,24 @@
         "zone_id": {
           "type": ["string", "null"],
           "description": "Optional patient safe zone ID associated with boundary breach alerts."
+        },
+        "acknowledged_at": {
+          "type": ["string", "null"],
+          "format": "date-time",
+          "description": "Timestamp when an active alert was acknowledged by a caregiver."
+        },
+        "acknowledged_by": {
+          "type": ["string", "null"],
+          "description": "User ID of the caregiver who acknowledged the alert."
+        },
+        "escalated_at": {
+          "type": ["string", "null"],
+          "format": "date-time",
+          "description": "Timestamp when an active alert was escalated to secondary contacts / emergency tier."
+        },
+        "escalated_by": {
+          "type": ["string", "null"],
+          "description": "User ID of the primary caregiver who escalated the alert."
         }
       }
     },
