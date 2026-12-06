@@ -124,12 +124,40 @@ class CircularSafeArea:
     radius_m: float
     safe_area_id: Optional[str] = None
 
+    def __post_init__(self) -> None:
+        if not (
+            math.isfinite(self.center_latitude)
+            and -90.0 <= self.center_latitude <= 90.0
+        ):
+            raise ValueError(
+                f"CircularSafeArea '{self.name}' latitude out of bounds: {self.center_latitude!r}."
+            )
+        if not (
+            math.isfinite(self.center_longitude)
+            and -180.0 <= self.center_longitude <= 180.0
+        ):
+            raise ValueError(
+                f"CircularSafeArea '{self.name}' longitude out of bounds: {self.center_longitude!r}."
+            )
+        if not (math.isfinite(self.radius_m) and self.radius_m > 0.0):
+            raise ValueError(
+                f"CircularSafeArea '{self.name}' radius_m must be finite and > 0, got {self.radius_m!r}."
+            )
+
     def contains(self, lat: float, lon: float, buffer_m: float = 0.0) -> bool:
         """Check if coordinate is within circular boundary plus buffer."""
+        if not (
+            math.isfinite(lat)
+            and math.isfinite(lon)
+            and math.isfinite(buffer_m)
+            and -90.0 <= lat <= 90.0
+            and -180.0 <= lon <= 180.0
+        ):
+            return False
         dist = float(
             haversine_distance(lat, lon, self.center_latitude, self.center_longitude)
         )
-        return dist <= (self.radius_m + buffer_m)
+        return dist <= (self.radius_m + max(0.0, buffer_m))
 
     def distance_to_boundary_m(self, lat: float, lon: float) -> float:
         """Signed distance to boundary in meters (negative = inside, positive = outside)."""
@@ -161,9 +189,26 @@ class PolygonSafeArea:
             raise ValueError(
                 f"PolygonSafeArea '{self.name}' requires at least 3 vertices."
             )
+        for idx, (lat, lon) in enumerate(self.vertices):
+            if not (math.isfinite(lat) and -90.0 <= lat <= 90.0):
+                raise ValueError(
+                    f"PolygonSafeArea '{self.name}' vertex {idx} latitude out of bounds: {lat!r}."
+                )
+            if not (math.isfinite(lon) and -180.0 <= lon <= 180.0):
+                raise ValueError(
+                    f"PolygonSafeArea '{self.name}' vertex {idx} longitude out of bounds: {lon!r}."
+                )
 
     def contains(self, lat: float, lon: float, buffer_m: float = 0.0) -> bool:
-        """Point-in-polygon ray casting algorithm."""
+        """Point-in-polygon ray casting algorithm with exact edge tolerance."""
+        if not (
+            math.isfinite(lat)
+            and math.isfinite(lon)
+            and math.isfinite(buffer_m)
+            and -90.0 <= lat <= 90.0
+            and -180.0 <= lon <= 180.0
+        ):
+            return False
         n = len(self.vertices)
         inside = False
         p1_lat, p1_lon = self.vertices[0]
@@ -180,11 +225,8 @@ class PolygonSafeArea:
 
         if inside:
             return True
-        if buffer_m > 0:
-            # Check if within buffer distance of any edge
-            dist = self.distance_to_boundary_m(lat, lon)
-            return dist <= buffer_m
-        return False
+        dist = self.distance_to_boundary_m(lat, lon)
+        return dist <= (max(0.0, buffer_m) + 1e-9)
 
     def distance_to_boundary_m(self, lat: float, lon: float) -> float:
         """Approximate distance in meters from point to polygon boundary."""
@@ -331,19 +373,24 @@ class SafeAreaBoundary:
             or "radius" in d
             or "center_latitude" in d
         ):
-            rad = float(d.get("radius_m", d.get("radius", 250.0)))
-            if "center" in d and isinstance(d["center"], (list, tuple)):
-                lat, lon = float(d["center"][0]), float(d["center"][1])
-            else:
-                lat = float(d.get("center_latitude", d.get("latitude", 0.0)))
-                lon = float(d.get("center_longitude", d.get("longitude", 0.0)))
-            return CircularSafeArea(
-                name=name,
-                center_latitude=lat,
-                center_longitude=lon,
-                radius_m=rad,
-                safe_area_id=safe_id,
-            )
+            try:
+                raw_rad = d.get("radius_m") if d.get("radius_m") is not None else d.get("radius", 250.0)
+                rad = float(raw_rad)
+                if "center" in d and isinstance(d["center"], (list, tuple)):
+                    lat, lon = float(d["center"][0]), float(d["center"][1])
+                else:
+                    lat = float(d.get("center_latitude", d.get("latitude", 0.0)))
+                    lon = float(d.get("center_longitude", d.get("longitude", 0.0)))
+                return CircularSafeArea(
+                    name=name,
+                    center_latitude=lat,
+                    center_longitude=lon,
+                    radius_m=rad,
+                    safe_area_id=safe_id,
+                )
+            except (ValueError, TypeError, KeyError, IndexError) as exc:
+                logger.warning(f"Ignoring invalid circular safe zone spec '{name}': {exc}")
+                return None
 
         # 2. Polygon specification
         if (
@@ -351,26 +398,30 @@ class SafeAreaBoundary:
             or "vertices" in d
             or "coordinates" in d
         ):
-            verts: List[Tuple[float, float]] = []
-            if "vertices" in d:
-                for v in d["vertices"]:
-                    verts.append((float(v[0]), float(v[1])))
-            elif "coordinates" in d:
-                raw_coords = d["coordinates"]
-                # Handle GeoJSON coordinates: [[[lon, lat], ...]]
-                if (
-                    raw_coords
-                    and isinstance(raw_coords[0], list)
-                    and isinstance(raw_coords[0][0], list)
-                ):
-                    raw_coords = raw_coords[0]
-                for c in raw_coords:
-                    # GeoJSON is [lon, lat]; convert to (lat, lon)
-                    verts.append((float(c[1]), float(c[0])))
-            if len(verts) >= 3:
-                return PolygonSafeArea(
-                    name=name, vertices=verts, safe_area_id=safe_id
-                )
+            try:
+                verts: List[Tuple[float, float]] = []
+                if "vertices" in d:
+                    for v in d["vertices"]:
+                        verts.append((float(v[0]), float(v[1])))
+                elif "coordinates" in d:
+                    raw_coords = d["coordinates"]
+                    # Handle GeoJSON coordinates: [[[lon, lat], ...]]
+                    if (
+                        raw_coords
+                        and isinstance(raw_coords[0], list)
+                        and isinstance(raw_coords[0][0], list)
+                    ):
+                        raw_coords = raw_coords[0]
+                    for c in raw_coords:
+                        # GeoJSON is [lon, lat]; convert to (lat, lon)
+                        verts.append((float(c[1]), float(c[0])))
+                if len(verts) >= 3:
+                    return PolygonSafeArea(
+                        name=name, vertices=verts, safe_area_id=safe_id
+                    )
+            except (ValueError, TypeError, KeyError, IndexError) as exc:
+                logger.warning(f"Ignoring invalid polygon safe zone spec '{name}': {exc}")
+                return None
 
         return None
 
@@ -382,7 +433,7 @@ class SafeAreaBoundary:
         Returns:
             Tuple of (SafeAreaState, distance_to_boundary_m, matched_zone_name)
         """
-        if not self.zones or math.isnan(lat) or math.isnan(lon):
+        if not self.zones or not math.isfinite(lat) or not math.isfinite(lon):
             return SafeAreaState.SAFE_AREA_UNAVAILABLE, None, None
 
         # Check if inside any zone

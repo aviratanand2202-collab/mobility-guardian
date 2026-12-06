@@ -32,12 +32,7 @@ future clinical validation.
   preserving power for a Tier 3 "Last Gasp" SOS transmission outweighs
   the latency cost of sparse polling.
 
-- **Endpoint Authentication & Authorization Model** — The current implementation
-  is designed as an isolated edge-prototype demonstration operating on a trusted local network.
-  Endpoints (`/api/telemetry/ingest`, `/api/alerts`, `/api/companion`, `/ws/risk`) enforce
-  patient consent records and parameter scoping, but do not yet integrate OAuth2/JWT
-  bearer authentication or mTLS. Production clinical deployments require reverse-proxy
-  TLS termination and cryptographic identity validation.
+- **Endpoint Authentication, Authorization & Deployment Topology** — The application enforces Argon2id password authentication, short-lived JWT bearer tokens, HttpOnly refresh cookies, patient-bound `mgd_` device credentials for telemetry ingestion, single-use WebSocket tickets, and dual-consent checks. However, it runs as a **single-process** FastAPI/SQLite service (in-process `TelemetrySilenceMonitor`, WebSocket registries, sliding-window rate-limit counters, and ML state buffers); horizontal multi-worker scaling requires externalizing shared state, rate-limiting, and scheduling. Built-in rate limiting (`/api/auth/login`, `/api/auth/register`, `/api/telemetry/ingest`) resets on process restart and does not provide distributed protection across multiple hosts or upstream proxy hops without WAF/reverse-proxy enforcement. Production clinical deployments must terminate HTTPS/WSS at a reverse proxy with explicit `JWT_SECRET`, `CORS_ALLOWED_ORIGINS`, and `WS_ALLOWED_ORIGINS`.
 
 - **State Machine TTL & Record Pruning** — In-memory and SQLite-backed state machines
   (PDR hysteresis, cell dismissal quarantine multipliers) maintain state across the demo

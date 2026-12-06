@@ -13,20 +13,39 @@ import json
 from typing import List, Optional
 from uuid import uuid4
 
-from fastapi import APIRouter, HTTPException, Query, status
-from sqlalchemy import select, delete
+from fastapi import APIRouter, Depends, HTTPException, Query, status
+from sqlalchemy import select, delete, update
 
-from app.db import async_session, SafeZoneRow
+from app.db import async_session, AlertRecordRow, ConsentRecordRow, GeofenceStateRow, SafeZoneRow
 from app.models import (
+    AlertStatus,
+    BoundaryState,
     SafeZoneCreate,
     SafeZoneUpdate,
     SafeZoneResponse,
     SafeZoneGeometryType,
+    validate_safe_identifier,
 )
 from app.routers.consent import is_consented
+from app.services.auth_service import (
+    AuthenticatedActor,
+    authorize_patient_access,
+    get_current_actor,
+)
+from app.state_machines.geofence_boundary import (
+    _push_pending_ws_alerts_safe,
+    _resolve_alert_if_pending,
+)
 from ml.src.geofence import CircularSafeArea, PolygonSafeArea
 
 router = APIRouter()
+
+
+def _validate_path_id(value: str, field_name: str = "user_id") -> str:
+    try:
+        return validate_safe_identifier(value, field_name)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
 
 
 def _row_to_response(row: SafeZoneRow) -> SafeZoneResponse:
@@ -121,11 +140,17 @@ def _validate_geometry(
 
 
 @router.post("/{user_id}", response_model=SafeZoneResponse, status_code=status.HTTP_201_CREATED)
-async def create_safe_zone(user_id: str, payload: SafeZoneCreate):
+async def create_safe_zone(
+    user_id: str,
+    payload: SafeZoneCreate,
+    actor: AuthenticatedActor = Depends(get_current_actor),
+):
     """
     Create a new patient-specific safe zone (Home, Company, etc.).
-    Requires authorized consent on file for the patient.
+    Requires primary_guardian authorization and patient consent.
     """
+    user_id = _validate_path_id(user_id, "user_id")
+    await authorize_patient_access(actor, user_id, action="manage_safety")
     if not await is_consented(user_id):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
@@ -166,6 +191,11 @@ async def create_safe_zone(user_id: str, payload: SafeZoneCreate):
 
     async with async_session() as session:
         session.add(row)
+        await session.execute(
+            update(ConsentRecordRow)
+            .where(ConsentRecordRow.user_id == user_id)
+            .values(safe_zones_managed=True)
+        )
         await session.commit()
 
     return _row_to_response(row)
@@ -175,11 +205,14 @@ async def create_safe_zone(user_id: str, payload: SafeZoneCreate):
 async def list_safe_zones(
     user_id: str,
     active_only: bool = Query(False, description="Filter for enabled zones only"),
+    actor: AuthenticatedActor = Depends(get_current_actor),
 ):
     """
     List configured safe zones for a patient.
-    Requires patient consent on file.
+    Requires assigned caregiver or patient self-access + consent.
     """
+    user_id = _validate_path_id(user_id, "user_id")
+    await authorize_patient_access(actor, user_id, action="read_patient_data")
     if not await is_consented(user_id):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
@@ -197,11 +230,18 @@ async def list_safe_zones(
 
 
 @router.get("/{user_id}/{zone_id}", response_model=SafeZoneResponse)
-async def get_safe_zone(user_id: str, zone_id: str):
+async def get_safe_zone(
+    user_id: str,
+    zone_id: str,
+    actor: AuthenticatedActor = Depends(get_current_actor),
+):
     """
     Retrieve a specific safe zone by ID for a patient.
-    Requires patient consent on file.
+    Requires assigned caregiver or patient self-access + consent.
     """
+    user_id = _validate_path_id(user_id, "user_id")
+    zone_id = _validate_path_id(zone_id, "zone_id")
+    await authorize_patient_access(actor, user_id, action="read_patient_data")
     if not await is_consented(user_id):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
@@ -226,18 +266,79 @@ async def get_safe_zone(user_id: str, zone_id: str):
     return _row_to_response(row)
 
 
+async def _clear_zone_breach_state(
+    session,
+    user_id: str,
+    zone_id: str,
+    now: datetime,
+    *,
+    delete_state: bool = False,
+) -> list[dict]:
+    """Resolve PENDING breach alerts for `zone_id` and reset or delete GeofenceStateRow."""
+    pending_ws: list[dict] = []
+    resolved_records = []
+
+    state_row = (
+        await session.execute(
+            select(GeofenceStateRow).where(
+                GeofenceStateRow.user_id == user_id,
+                GeofenceStateRow.zone_id == zone_id,
+            )
+        )
+    ).scalar_one_or_none()
+
+    pending_alerts = (
+        await session.execute(
+            select(AlertRecordRow).where(
+                AlertRecordRow.user_id == user_id,
+                AlertRecordRow.zone_id == zone_id,
+                AlertRecordRow.status == AlertStatus.PENDING.value,
+            )
+        )
+    ).scalars().all()
+    for alert_row in pending_alerts:
+        await _resolve_alert_if_pending(
+            session, alert_row.alert_id, now, resolved_records, pending_ws
+        )
+
+    if state_row is not None:
+        if state_row.active_alert_id:
+            await _resolve_alert_if_pending(
+                session, state_row.active_alert_id, now, resolved_records, pending_ws
+            )
+        if delete_state:
+            await session.delete(state_row)
+        else:
+            state_row.state = BoundaryState.OUTSIDE.value
+            state_row.consecutive_outside = 0
+            state_row.consecutive_inside = 0
+            state_row.active_alert_id = None
+            state_row.updated_at = now
+
+    return pending_ws
+
+
 @router.put("/{user_id}/{zone_id}", response_model=SafeZoneResponse)
-async def update_safe_zone(user_id: str, zone_id: str, payload: SafeZoneUpdate):
+async def update_safe_zone(
+    user_id: str,
+    zone_id: str,
+    payload: SafeZoneUpdate,
+    actor: AuthenticatedActor = Depends(get_current_actor),
+):
     """
     Update an existing safe zone (name, description, geometry, or enabled state).
-    Requires patient consent on file.
+    Requires primary_guardian authorization and patient consent.
     """
+    user_id = _validate_path_id(user_id, "user_id")
+    zone_id = _validate_path_id(zone_id, "zone_id")
+    await authorize_patient_access(actor, user_id, action="manage_safety")
     if not await is_consented(user_id):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Consent not granted for this patient.",
         )
 
+    pending_ws: list[dict] = []
     async with async_session() as session:
         result = await session.execute(
             select(SafeZoneRow).where(
@@ -253,6 +354,10 @@ async def update_safe_zone(user_id: str, zone_id: str, payload: SafeZoneUpdate):
                 detail=f"Safe zone '{zone_id}' not found for patient '{user_id}'.",
             )
 
+        existing_vertices = (
+            json.loads(row.polygon_vertices_json) if row.polygon_vertices_json else None
+        )
+
         # Determine effective values after update
         new_name = payload.name if payload.name is not None else row.name
         new_geom_type = (
@@ -266,7 +371,7 @@ async def update_safe_zone(user_id: str, zone_id: str, payload: SafeZoneUpdate):
         new_vertices = (
             payload.polygon_vertices
             if payload.polygon_vertices is not None
-            else (json.loads(row.polygon_vertices_json) if row.polygon_vertices_json else None)
+            else existing_vertices
         )
 
         _validate_geometry(
@@ -276,6 +381,25 @@ async def update_safe_zone(user_id: str, zone_id: str, payload: SafeZoneUpdate):
             center_lng=new_lng,
             radius_m=new_radius,
             polygon_vertices=new_vertices,
+        )
+
+        geometry_changed = (
+            new_geom_type.value != row.geometry_type
+            or (
+                new_geom_type == SafeZoneGeometryType.CIRCLE
+                and (
+                    new_lat != row.center_lat
+                    or new_lng != row.center_lng
+                    or new_radius != row.radius_m
+                )
+            )
+            or (
+                new_geom_type == SafeZoneGeometryType.POLYGON
+                and new_vertices != existing_vertices
+            )
+        )
+        enabled_changed = (
+            payload.is_enabled is not None and bool(payload.is_enabled) != bool(row.is_enabled)
         )
 
         row.name = new_name
@@ -297,10 +421,19 @@ async def update_safe_zone(user_id: str, zone_id: str, payload: SafeZoneUpdate):
         if payload.is_enabled is not None:
             row.is_enabled = payload.is_enabled
 
-        row.updated_at = datetime.now(timezone.utc)
+        now = datetime.now(timezone.utc)
+        row.updated_at = now
+        if geometry_changed or enabled_changed:
+            pending_ws = await _clear_zone_breach_state(
+                session, user_id, zone_id, now, delete_state=False
+            )
         await session.commit()
 
-        return _row_to_response(row)
+        resp_model = _row_to_response(row)
+
+    if pending_ws:
+        await _push_pending_ws_alerts_safe(user_id, pending_ws)
+    return resp_model
 
 
 @router.delete("/{user_id}/{zone_id}")
@@ -308,17 +441,23 @@ async def delete_or_disable_safe_zone(
     user_id: str,
     zone_id: str,
     permanent: bool = Query(False, description="If True, permanently delete record; if False, soft-disable zone."),
+    actor: AuthenticatedActor = Depends(get_current_actor),
 ):
     """
     Disable (default) or permanently delete a safe zone for a patient.
-    Requires patient consent on file.
+    Requires primary_guardian authorization and patient consent.
     """
+    user_id = _validate_path_id(user_id, "user_id")
+    zone_id = _validate_path_id(zone_id, "zone_id")
+    await authorize_patient_access(actor, user_id, action="manage_safety")
     if not await is_consented(user_id):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Consent not granted for this patient.",
         )
 
+    now = datetime.now(timezone.utc)
+    pending_ws: list[dict] = []
     async with async_session() as session:
         result = await session.execute(
             select(SafeZoneRow).where(
@@ -335,11 +474,21 @@ async def delete_or_disable_safe_zone(
             )
 
         if permanent:
+            pending_ws = await _clear_zone_breach_state(
+                session, user_id, zone_id, now, delete_state=True
+            )
             await session.delete(row)
             await session.commit()
+            if pending_ws:
+                await _push_pending_ws_alerts_safe(user_id, pending_ws)
             return {"status": "deleted", "zone_id": zone_id, "user_id": user_id}
         else:
             row.is_enabled = False
-            row.updated_at = datetime.now(timezone.utc)
+            row.updated_at = now
+            pending_ws = await _clear_zone_breach_state(
+                session, user_id, zone_id, now, delete_state=False
+            )
             await session.commit()
+            if pending_ws:
+                await _push_pending_ws_alerts_safe(user_id, pending_ws)
             return {"status": "disabled", "zone_id": zone_id, "user_id": user_id}

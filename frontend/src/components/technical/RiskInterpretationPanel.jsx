@@ -1,4 +1,5 @@
 import React from 'react'
+import { resolveMlEvaluationState } from '../mlEvaluationStatus'
 
 /**
  * Risk Interpretation & Decision Rationale Panel (Technical View)
@@ -64,27 +65,34 @@ export default function RiskInterpretationPanel({
   const pollingTier = targetRisk?.polling_tier != null ? targetRisk.polling_tier : 0
   const pollingMode = targetRisk?.polling_instruction?.mode || 'CONTINUOUS'
 
-  // ML metrics
-  const engineStatus = mlEval?.engine_status || (mlEval ? 'ACTIVE' : 'INACTIVE')
-  const evidenceStatus = mlEval?.evidence_status || 'UNAVAILABLE'
-  const isWindowEvaluated = evidenceStatus === 'WINDOW_EVALUATED' && engineStatus === 'ACTIVE'
-  const isCollecting = evidenceStatus === 'INSUFFICIENT_EVIDENCE' || (mlEval && !isWindowEvaluated && evidenceStatus !== 'ERROR')
-  const isUnavailable = !mlEval || evidenceStatus === 'ERROR' || engineStatus !== 'ACTIVE'
+  // ML metrics via canonical 6-state resolver
+  const mlState = resolveMlEvaluationState(mlEval, { hasLiveConnection: true })
+  const evidenceStatus = mlState.status
+  const isWindowEvaluated = mlState.isFresh
+  const isCarriedForward = mlState.isCarriedForward
+  const isDegradedFallback = mlState.status === 'DEGRADED_SIGNAL_FALLBACK'
+  const isInsufficientEvidence = mlState.status === 'INSUFFICIENT_EVIDENCE'
+  const isCollecting = mlState.status === 'ACCUMULATING_WINDOW'
+  const isUnavailable = mlState.status === 'ERROR' || mlState.status === 'UNAVAILABLE'
 
   const calProb = mlEval?.calibrated_probability != null ? Number(mlEval.calibrated_probability) : null
   const rawProb = mlEval?.raw_probability != null ? Number(mlEval.raw_probability) : null
 
-  // Model decision state and phenotype: strictly mirror model outputs
+  // Model decision state and phenotype: never label carried-forward predictions as newly evaluated
   const rawDecision = mlEval?.decision_state || mlEval?.display_state
-  const mlDecision = isWindowEvaluated
+  const mlDecision = (isWindowEvaluated || isCarriedForward)
     ? (rawDecision || (mlEval?.behavioral_indicator && mlEval.behavioral_indicator !== 'NORMAL' ? 'SUSPICIOUS' : 'NORMAL'))
     : isCollecting
     ? 'COLLECTING'
+    : isDegradedFallback
+    ? 'DEGRADED_FALLBACK'
+    : isInsufficientEvidence
+    ? 'INSUFFICIENT_EVIDENCE'
     : 'UNAVAILABLE'
 
   const behavioralIndicator = mlEval?.behavioral_indicator || null
   const behavioralConfidence = mlEval?.behavioral_confidence != null ? Number(mlEval.behavioral_confidence) : null
-  const windowId = mlEval?.window_id || null
+  const windowId = mlState.sourceWindowId || mlEval?.window_id || null
 
   // Explainability top features
   const topFeatures = targetRisk?.explainability?.top_features || []
@@ -117,11 +125,12 @@ export default function RiskInterpretationPanel({
     }
   }
 
-  // Count distinct evaluated windows for current user/session
+  // Count distinct freshly evaluated windows for current user/session
   const distinctWindows = new Set()
   userHistory.forEach((h) => {
-    const wId = h.ml_evaluation?.window_id
-    if (wId && h.ml_evaluation?.evidence_status === 'WINDOW_EVALUATED') {
+    const hState = resolveMlEvaluationState(h.ml_evaluation, { hasLiveConnection: true })
+    const wId = hState.sourceWindowId
+    if (wId && hState.isFresh) {
       distinctWindows.add(wId)
     }
   })
@@ -136,13 +145,25 @@ export default function RiskInterpretationPanel({
 
   // Determine trace stage statuses
   // Stage 1: ML Evaluation
-  let stage1Status = 'UNAVAILABLE'
-  let stage1Text = 'Offline / Disabled'
+  let stage1Status = mlState.status === 'ERROR' ? 'ERROR' : 'UNAVAILABLE'
+  let stage1Text = mlState.status === 'ERROR' ? mlState.title : 'Offline / Disabled'
   let stage1Class = 'trace-badge-neutral'
   if (isWindowEvaluated) {
     stage1Status = 'EVALUATED'
     stage1Text = `${mlDecision}${calProb != null ? ` (${(calProb * 100).toFixed(1)}%)` : ''}`
     stage1Class = mlDecision === 'SUSPICIOUS' ? 'trace-badge-warning' : 'trace-badge-info'
+  } else if (isCarriedForward) {
+    stage1Status = 'CARRIED_FORWARD'
+    stage1Text = `Prior Window${mlState.evalTimeFormatted ? ` (${mlState.evalTimeFormatted})` : ''}${calProb != null ? ` · ${(calProb * 100).toFixed(1)}%` : ''}`
+    stage1Class = 'trace-badge-amber'
+  } else if (isDegradedFallback) {
+    stage1Status = 'DEGRADED_FALLBACK'
+    stage1Text = 'GPS Degraded — PDR Fallback Active'
+    stage1Class = 'trace-badge-amber'
+  } else if (isInsufficientEvidence) {
+    stage1Status = 'INSUFFICIENT'
+    stage1Text = 'Insufficient / Non-Evaluable Evidence'
+    stage1Class = 'trace-badge-amber'
   } else if (isCollecting) {
     stage1Status = 'COLLECTING'
     stage1Text = '120s Window Accumulating'
@@ -230,25 +251,45 @@ export default function RiskInterpretationPanel({
           <div className="comparison-card-header">
             <span className="card-badge ml-card-badge">🔬 Observational ML (Shadow)</span>
             <span className={`status-tag status-tag-${evidenceStatus.toLowerCase()}`}>
-              {isWindowEvaluated ? 'Window Evaluated' : isCollecting ? 'Collecting' : 'Offline'}
+              {mlState.pillText}
             </span>
           </div>
 
           <div className="comparison-metric-body">
             <div className="metric-primary-row">
               <span className="metric-big-value">
-                {isWindowEvaluated && calProb != null ? `${(calProb * 100).toFixed(1)}%` : '--'}
+                {mlState.hasScore && calProb != null ? `${(calProb * 100).toFixed(1)}%` : '--'}
               </span>
-              <span className="metric-sublabel">Outlier Probability</span>
+              <span className="metric-sublabel">
+                {isCarriedForward
+                  ? `Carried-Forward Probability${mlState.evalTimeFormatted ? ` (${mlState.evalTimeFormatted})` : ''}`
+                  : isDegradedFallback
+                  ? 'ML Suspended (PDR Fallback)'
+                  : 'Outlier Probability'}
+              </span>
             </div>
 
             <div className="comparison-details-list">
               <div className="comp-detail-row">
                 <span className="comp-label">Classification / Decision:</span>
                 <span className={`comp-val mono ${mlDecision === 'SUSPICIOUS' ? 'text-warning' : ''}`}>
-                  {isWindowEvaluated ? mlDecision : isCollecting ? 'Accumulating 120s' : 'Unavailable'}
+                  {(isWindowEvaluated || isCarriedForward)
+                    ? mlDecision
+                    : isCollecting
+                    ? 'Accumulating 120s'
+                    : isDegradedFallback
+                    ? 'PDR Fallback (GPS Degraded)'
+                    : isInsufficientEvidence
+                    ? 'Insufficient Evidence'
+                    : mlState.title}
                 </span>
               </div>
+              {mlState.evalTimeFormatted && (
+                <div className="comp-detail-row">
+                  <span className="comp-label">Evaluation Time:</span>
+                  <span className="comp-val mono text-xs">{mlState.evalTimeFormatted}</span>
+                </div>
+              )}
               {rawProb != null && (
                 <div className="comp-detail-row">
                   <span className="comp-label">Raw Model Probability:</span>
@@ -258,7 +299,11 @@ export default function RiskInterpretationPanel({
               <div className="comp-detail-row">
                 <span className="comp-label">Behavioral Phenotype:</span>
                 <span className="comp-val mono font-semibold">
-                  {behavioralIndicator ? behavioralIndicator : isWindowEvaluated ? 'NORMAL' : 'Unavailable'}
+                  {behavioralIndicator
+                    ? behavioralIndicator
+                    : (isWindowEvaluated || isCarriedForward)
+                    ? 'NORMAL'
+                    : mlState.pillText}
                 </span>
               </div>
               {behavioralConfidence != null && (

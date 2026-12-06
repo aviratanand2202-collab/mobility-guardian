@@ -50,7 +50,9 @@ def _clean_tables():
             await session.execute(delete(CompanionSessionRow))
             await session.execute(
                 delete(RiskScoreHistoryRow).where(
-                    RiskScoreHistoryRow.user_id.in_(["patient_alice", "test_user_2", "test_user_3", "patient_beijing"])
+                    RiskScoreHistoryRow.user_id.in_(
+                        ["patient_alice", "test_user_2", "test_user_3", "patient_beijing", "patient_comp_ooo"]
+                    )
                 )
             )
             await session.commit()
@@ -60,6 +62,50 @@ def _clean_tables():
     asyncio.run(_clean())
     yield
     asyncio.run(_clean())
+
+
+def _seed_patient_location(
+    patient_id: str,
+    lat: float,
+    lng: float,
+    ts: datetime | None = None,
+) -> None:
+    """Persist patient coordinates in RiskScoreHistoryRow so server-side evaluation uses them."""
+    timestamp = ts or datetime.now(timezone.utc)
+    raw = json.dumps({
+        "risk_tier": "LOW",
+        "risk_score": 10.0,
+        "polling_tier": 1,
+        "location": {"lat": lat, "lng": lng, "accuracy_m": 5.0},
+    })
+
+    async def _insert():
+        async with async_session() as session:
+            session.add(
+                RiskScoreHistoryRow(
+                    user_id=patient_id,
+                    timestamp=timestamp,
+                    risk_tier="LOW",
+                    risk_score=10.0,
+                    polling_tier=1,
+                    grid_cell_id="8928308280fffff",
+                    raw_output_json=raw,
+                )
+            )
+            await session.commit()
+
+    asyncio.run(_insert())
+
+
+def _clear_patient_location(patient_id: str) -> None:
+    async def _delete():
+        async with async_session() as session:
+            await session.execute(
+                delete(RiskScoreHistoryRow).where(RiskScoreHistoryRow.user_id == patient_id)
+            )
+            await session.commit()
+
+    asyncio.run(_delete())
 
 
 @pytest.fixture
@@ -170,10 +216,12 @@ def test_companion_consent_and_location_lifecycle(client):
     assert loc_res.status_code == 200
     assert loc_res.json()["status"] == "recorded"
 
-    # 4. Caregiver queries active companion session (Accompaniment: With Companion)
+    # 4. Caregiver queries active companion session using server-side patient telemetry (With Companion)
+    t_now = datetime.now(timezone.utc)
+    _seed_patient_location("patient_alice", 37.7750, -122.4194, ts=t_now - timedelta(seconds=1))
     active_res = client.get(
         "/api/companion/sessions/active/patient_alice",
-        params={"patient_lat": 37.7750, "patient_lng": -122.4194, "threshold_meters": 50.0},
+        params={"threshold_meters": 50.0},
     )
     assert active_res.status_code == 200
     session_data = active_res.json()["active_session"]
@@ -185,16 +233,18 @@ def test_companion_consent_and_location_lifecycle(client):
     # Privacy check: Friend Sarah is alias, personal ID is not exposed
     assert session_data["companion_alias"] == "Friend Sarah"
 
-    # 5. Accompaniment status: Separated when distance exceeds threshold
+    # 5. Accompaniment status: Separated when persisted patient location moves beyond threshold
+    _seed_patient_location("patient_alice", 37.7800, -122.4194, ts=t_now)
     active_res_far = client.get(
         "/api/companion/sessions/active/patient_alice",
-        params={"patient_lat": 37.7800, "patient_lng": -122.4194, "threshold_meters": 50.0},
+        params={"threshold_meters": 50.0},
     )
     session_data_far = active_res_far.json()["active_session"]
     assert session_data_far["accompaniment_status"] == "Separated"
     assert session_data_far["separation_distance_m"] > 50.0
 
     # 6. Accompaniment status: Unverified when patient coords missing
+    _clear_patient_location("patient_alice")
     active_res_no_coords = client.get("/api/companion/sessions/active/patient_alice")
     session_data_no_coords = active_res_no_coords.json()["active_session"]
     assert session_data_no_coords["accompaniment_status"] == "Accompaniment Unverified"
@@ -317,9 +367,10 @@ def test_active_session_syncs_companion_location_from_risk_history(client):
     )
     assert create_res.status_code == 200
 
+    _seed_patient_location("test_user_2", 37.77490, -122.41940)
     active_res = client.get(
         "/api/companion/sessions/active/test_user_2",
-        params={"patient_lat": 37.77490, "patient_lng": -122.41940, "threshold_meters": 50.0},
+        params={"threshold_meters": 50.0},
     )
     assert active_res.status_code == 200
     session_data = active_res.json()["active_session"]
@@ -383,9 +434,10 @@ def test_accompanied_departure_outside_safe_zone_is_not_reported_as_separation(c
     )
 
     # Patient at (37.7800, -122.4194) - companion is ~11m away at (37.7801, -122.4194)
+    _seed_patient_location("test_user_2", 37.7800, -122.4194, ts=now_utc)
     active_res = client.get(
         "/api/companion/sessions/active/test_user_2",
-        params={"patient_lat": 37.7800, "patient_lng": -122.4194, "threshold_meters": 50.0},
+        params={"threshold_meters": 50.0},
     )
     assert active_res.status_code == 200
     data = active_res.json()["active_session"]
@@ -441,9 +493,10 @@ def test_stale_companion_location_results_in_unverified_and_stale_flag(client):
         },
     )
 
+    _seed_patient_location("test_user_2", 37.7750, -122.4194)
     active_res = client.get(
         "/api/companion/sessions/active/test_user_2",
-        params={"patient_lat": 37.7750, "patient_lng": -122.4194, "threshold_meters": 50.0},
+        params={"threshold_meters": 50.0},
     )
     assert active_res.status_code == 200
     data = active_res.json()["active_session"]
@@ -491,9 +544,10 @@ def test_patient_without_configured_safe_zone_reports_safe_zone_unconfigured(cli
         },
     )
 
+    _seed_patient_location("test_user_2", 37.7800, -122.4194, ts=now_utc)
     active_res = client.get(
         "/api/companion/sessions/active/test_user_2",
-        params={"patient_lat": 37.7800, "patient_lng": -122.4194, "threshold_meters": 50.0},
+        params={"threshold_meters": 50.0},
     )
     assert active_res.status_code == 200
     data = active_res.json()["active_session"]
@@ -549,9 +603,10 @@ def test_patient_with_beijing_safe_zone_uses_actual_configured_coordinates(clien
         },
     )
 
+    _seed_patient_location("patient_beijing", 39.9892, 116.3184, ts=now_utc)
     active_res = client.get(
         "/api/companion/sessions/active/patient_beijing",
-        params={"patient_lat": 39.9892, "patient_lng": 116.3184, "threshold_meters": 50.0},
+        params={"threshold_meters": 50.0},
     )
     assert active_res.status_code == 200
     data = active_res.json()["active_session"]
@@ -561,3 +616,78 @@ def test_patient_with_beijing_safe_zone_uses_actual_configured_coordinates(clien
     assert data["safe_zone"]["center"] == [39.9847, 116.3184]
     assert data["safe_zone_departure_accompanied"] is True
 
+
+def test_companion_location_ignores_duplicate_and_out_of_order_updates(client):
+    """Batch 4F: Delayed or duplicate companion location timestamps must not roll back newer fixes."""
+    _grant_patient_consent(client, "patient_comp_ooo")
+    create_res = client.post(
+        "/api/companion/sessions/create",
+        json={"patient_id": "patient_comp_ooo", "validity_minutes": 60},
+    )
+    session_id = create_res.json()["session_id"]
+    invite_token = create_res.json()["invite_token"]
+
+    consent_res = client.post(
+        f"/api/companion/invite/{invite_token}/consent",
+        json={"granted": True, "companion_alias": "Friend Alex"},
+    )
+    assert consent_res.status_code == 200
+
+    t_new = datetime.now(timezone.utc) - timedelta(seconds=5)
+    t_old = t_new - timedelta(seconds=20)
+
+    # 1. Newer fix recorded first (with companion right next to patient)
+    res_new = client.post(
+        f"/api/companion/sessions/{session_id}/location",
+        json={
+            "companion_token": invite_token,
+            "lat": 37.7750,
+            "lng": -122.4194,
+            "accuracy_m": 4.0,
+            "timestamp": t_new.isoformat(),
+        },
+    )
+    assert res_new.status_code == 200
+    assert res_new.json()["status"] == "recorded"
+
+    # 2. Duplicate explicit timestamp -> ignored without overwriting coordinates/accuracy
+    res_dup = client.post(
+        f"/api/companion/sessions/{session_id}/location",
+        json={
+            "companion_token": invite_token,
+            "lat": 37.7900,
+            "lng": -122.4300,
+            "accuracy_m": 25.0,
+            "timestamp": t_new.isoformat(),
+        },
+    )
+    assert res_dup.status_code == 200
+    assert res_dup.json()["status"] == "ignored_stale"
+    assert res_dup.json()["timestamp"] == t_new.isoformat()
+
+    # 3. Older out-of-order fix -> ignored without rolling back position or timestamp
+    res_old = client.post(
+        f"/api/companion/sessions/{session_id}/location",
+        json={
+            "companion_token": invite_token,
+            "lat": 37.7600,
+            "lng": -122.4000,
+            "accuracy_m": 18.0,
+            "timestamp": t_old.isoformat(),
+        },
+    )
+    assert res_old.status_code == 200
+    assert res_old.json()["status"] == "ignored_stale"
+    assert res_old.json()["timestamp"] == t_new.isoformat()
+
+    _seed_patient_location("patient_comp_ooo", 37.7750, -122.4194, ts=t_new)
+    active_res = client.get(
+        "/api/companion/sessions/active/patient_comp_ooo",
+        params={"threshold_meters": 50.0},
+    )
+    assert active_res.status_code == 200
+    session_data = active_res.json()["active_session"]
+    assert session_data["last_companion_lat"] == 37.7750
+    assert session_data["last_companion_lng"] == -122.4194
+    assert session_data["last_companion_accuracy_m"] == 4.0
+    assert session_data["accompaniment_status"] == "With Companion"

@@ -117,6 +117,7 @@ def train_and_serialize_models(output_dir: str = "ml/models/xgboost") -> Dict[st
         "n_features": len(feature_cols),
         "target_features": list(cfg.target_features),
         "horizons_sec": list(cfg.horizons_sec),
+        "threshold_space": "calibrated",
         "hyperparameters": {
             "learning_rate": cfg.xgb_learning_rate,
             "max_depth": cfg.xgb_max_depth,
@@ -180,22 +181,38 @@ def train_and_serialize_models(output_dir: str = "ml/models/xgboost") -> Dict[st
             verbose_eval=False,
         )
 
-        val_probs = bst.predict(dval)
-        best_xgb_thresh = 0.5
-        best_xgb_f1 = -1.0
+        best_iter = int(bst.best_iteration)
+        val_probs = bst.predict(dval, iteration_range=(0, best_iter + 1))
+
+        # Fit probability calibrator on validation raw probabilities BEFORE threshold selection
+        calibrator = LogisticRegression()
+        calibrator.fit(val_probs.reshape(-1, 1), y_va)
+        val_cal_probs = calibrator.predict_proba(val_probs.reshape(-1, 1))[:, 1]
+
+        # Tune decision threshold in calibrated probability space to match runtime inference
+        best_cal_thresh = 0.5
+        best_cal_f1 = -1.0
+        for cand_t in np.linspace(cfg.xgb_threshold_min, cfg.xgb_threshold_max, cfg.xgb_threshold_steps):
+            preds = (val_cal_probs >= cand_t).astype(int)
+            f1 = f1_score(y_va, preds, average="macro", zero_division=0)
+            if f1 > best_cal_f1:
+                best_cal_f1 = f1
+                best_cal_thresh = float(cand_t)
+
+        # Also verify raw-probability benchmark reproducibility against frozen artifacts
+        best_raw_thresh = 0.5
+        best_raw_f1 = -1.0
         for cand_t in np.linspace(cfg.xgb_threshold_min, cfg.xgb_threshold_max, cfg.xgb_threshold_steps):
             preds = (val_probs >= cand_t).astype(int)
             f1 = f1_score(y_va, preds, average="macro", zero_division=0)
-            if f1 > best_xgb_f1:
-                best_xgb_f1 = f1
-                best_xgb_thresh = float(cand_t)
+            if f1 > best_raw_f1:
+                best_raw_f1 = f1
+                best_raw_thresh = float(cand_t)
 
-        calibrator = LogisticRegression()
-        calibrator.fit(val_probs.reshape(-1, 1), y_va)
-
-        te_probs = bst.predict(dtest)
-        pred_te_xgb = (te_probs >= best_xgb_thresh).astype(int)
-        _ = calibrator.predict_proba(te_probs.reshape(-1, 1))[:, 1]
+        te_probs = bst.predict(dtest, iteration_range=(0, best_iter + 1))
+        pred_te_raw = (te_probs >= best_raw_thresh).astype(int)
+        te_cal_probs = calibrator.predict_proba(te_probs.reshape(-1, 1))[:, 1]
+        pred_te_xgb = (te_cal_probs >= best_cal_thresh).astype(int)
 
         # REPRODUCIBILITY VERIFICATION
         canon_h = canon_preds_df[canon_preds_df["horizon_sec"] == h].copy()
@@ -204,7 +221,7 @@ def train_and_serialize_models(output_dir: str = "ml/models/xgboost") -> Dict[st
 
         assert len(canon_probs) == len(te_probs), f"Length mismatch: {len(canon_probs)} != {len(te_probs)}"
         prob_diff = np.max(np.abs(canon_probs - te_probs))
-        pred_mismatches = int(np.sum(canon_preds != pred_te_xgb))
+        pred_mismatches = int(np.sum(canon_preds != pred_te_raw))
         print(f"  Reproducibility Check (Horizon {h}s):")
         print(f"    Max probability diff: {prob_diff:.8f}")
         print(f"    Binary prediction mismatches: {pred_mismatches}/{len(te_probs)}")
@@ -212,11 +229,11 @@ def train_and_serialize_models(output_dir: str = "ml/models/xgboost") -> Dict[st
         assert prob_diff < 1e-4, f"Horizon {h}s probabilities diverged from benchmark! Diff={prob_diff}"
         assert pred_mismatches == 0, f"Horizon {h}s predictions diverged! Mismatches={pred_mismatches}"
 
-        # Verify threshold against report
+        # Verify raw threshold against report
         report_h = canon_report["horizons"][f"horizon_{h}s"]["optimal_parameters"]
         expected_thresh = report_h["xgb_best_threshold"]
-        assert abs(best_xgb_thresh - expected_thresh) < 1e-6, (
-            f"Horizon {h}s threshold mismatch: {best_xgb_thresh} != {expected_thresh}"
+        assert abs(best_raw_thresh - expected_thresh) < 1e-6, (
+            f"Horizon {h}s raw threshold mismatch: {best_raw_thresh} != {expected_thresh}"
         )
 
         # Save native XGBoost JSON model
@@ -225,25 +242,27 @@ def train_and_serialize_models(output_dir: str = "ml/models/xgboost") -> Dict[st
         bst.save_model(model_filepath)
         print(f"  Saved model artifact: {model_filepath}")
 
-        # Compute horizon test metrics
+        # Compute calibrated horizon test metrics
         macro_f1 = float(f1_score(y_te, pred_te_xgb, average="macro", zero_division=0))
         f1_pos = float(f1_score(y_te, pred_te_xgb, pos_label=1, zero_division=0))
         f1_neg = float(f1_score(y_te, pred_te_xgb, pos_label=0, zero_division=0))
         prec_pos = float(precision_score(y_te, pred_te_xgb, pos_label=1, zero_division=0))
         rec_pos = float(recall_score(y_te, pred_te_xgb, pos_label=1, zero_division=0))
-        roc_auc = float(roc_auc_score(y_te, te_probs))
-        pr_auc = float(average_precision_score(y_te, te_probs))
-        brier = float(brier_score_loss(y_te, te_probs))
+        roc_auc = float(roc_auc_score(y_te, te_cal_probs))
+        pr_auc = float(average_precision_score(y_te, te_cal_probs))
+        brier = float(brier_score_loss(y_te, te_cal_probs))
         cm = confusion_matrix(y_te, pred_te_xgb, labels=[0, 1])
         tn, fp, fn, tp = cm.ravel()
 
         metadata["horizons"][f"{h}s"] = {
             "horizon_sec": h,
             "model_file": model_filename,
-            "optimal_threshold": float(best_xgb_thresh),
+            "optimal_threshold": float(best_cal_thresh),
+            "threshold_space": "calibrated",
+            "raw_threshold": float(best_raw_thresh),
             "mad_best_kappa": float(report_h["mad_best_kappa"]),
             "pct_best_p95_count": int(report_h["pct_best_p95_count"]),
-            "best_iteration": int(bst.best_iteration),
+            "best_iteration": best_iter,
             "calibrator": {
                 "coef": calibrator.coef_.tolist(),
                 "intercept": calibrator.intercept_.tolist(),

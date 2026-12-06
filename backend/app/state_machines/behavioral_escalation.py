@@ -16,9 +16,16 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import logging
+from pathlib import Path
+import sys
 import threading
 from typing import Any, Dict, Optional, Tuple
 
+_REPO_ROOT = Path(__file__).resolve().parent.parent.parent.parent
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
+from ml.src.decision import EvaluationStatus
 from app.models import RiskTier, SignalState, TelemetryPayload
 
 logger = logging.getLogger(__name__)
@@ -52,8 +59,10 @@ class BehavioralEscalationState:
     hr_corroboration_detail: Optional[str] = None
     target_tier: Optional[RiskTier] = None
     target_score: Optional[float] = None
+    active_alert_id: Optional[str] = None
+    recovery_confirmed: bool = False
 
-    def reset(self, reason: str = "") -> None:
+    def reset(self, reason: str = "", *, clear_active_alert: bool = True) -> None:
         """Reset consecutive counter and escalation state."""
         if self.consecutive_anomalous_windows > 0 or self.is_escalated:
             logger.info(f"[BehavioralEscalation] Resetting state for user '{self.user_id}': {reason}")
@@ -69,6 +78,9 @@ class BehavioralEscalationState:
         self.hr_corroboration_detail = None
         self.target_tier = None
         self.target_score = None
+        self.recovery_confirmed = False
+        if clear_active_alert:
+            self.active_alert_id = None
 
 
 def get_or_create_behavioral_state(user_id: str) -> BehavioralEscalationState:
@@ -103,49 +115,65 @@ def evaluate_behavioral_escalation(
     user_id = payload.user_id
     state = get_or_create_behavioral_state(user_id)
 
-    # 1. Degraded GPS check: if signal is degraded, bypass ML behavioral escalation
-    if payload.signal_status.state == SignalState.DEGRADED_SIGNAL:
-        state.reset("GPS signal degraded; PDR displacement fallback active")
-        return False, None
-
-    # Parse and normalize timestamp
+    # Parse and normalize timestamp first so out-of-order DEGRADED_SIGNAL cannot wipe newer state.
     ts = payload.timestamp
     if ts.tzinfo is None:
         ts = ts.replace(tzinfo=timezone.utc)
+
+    # 1. Degraded GPS check: if signal is degraded (and not out-of-order), bypass ML behavioral escalation
+    if payload.signal_status.state == SignalState.DEGRADED_SIGNAL:
+        if state.last_observation_time is not None and (ts - state.last_observation_time).total_seconds() < 0:
+            logger.info(
+                f"[BehavioralEscalation] Out-of-order degraded telemetry for user '{user_id}'; ignoring without state reset"
+            )
+            return False, None
+        state.reset("GPS signal degraded; PDR displacement fallback active", clear_active_alert=False)
+        return False, None
 
     # 2. Stale telemetry / temporal gap check & out-of-order protection (Scenario J)
     if state.last_observation_time is not None:
         gap_sec = (ts - state.last_observation_time).total_seconds()
         if gap_sec < 0:
-            logger.info(f"[BehavioralEscalation] Out-of-order telemetry for user '{user_id}' (delta: {gap_sec:.1f}s); ignoring without counter change")
-            return state.is_escalated, state.escalation_reason
+            logger.info(
+                f"[BehavioralEscalation] Out-of-order telemetry for user '{user_id}' (delta: {gap_sec:.1f}s); ignoring without counter change or future escalation leak"
+            )
+            return False, None
         elif gap_sec == 0:
             logger.debug(f"[BehavioralEscalation] Duplicate telemetry timestamp for user '{user_id}'; ignoring duplicate")
             return state.is_escalated, state.escalation_reason
         elif gap_sec > MAX_STALE_GAP_SECONDS:
-            state.reset(f"Temporal telemetry gap of {gap_sec:.1f}s exceeded threshold ({MAX_STALE_GAP_SECONDS}s)")
+            state.reset(
+                f"Temporal telemetry gap of {gap_sec:.1f}s exceeded threshold ({MAX_STALE_GAP_SECONDS}s)",
+                clear_active_alert=False,
+            )
         state.last_observation_time = ts
     else:
         state.last_observation_time = ts
 
-    # 3. Check for stale evidence expiration on active escalation
-    # Stale evidence cannot silently sustain an escalation indefinitely.
-    if state.is_escalated and state.last_confirmed_anomalous_time is not None:
+    # 3. Check for stale evidence expiration on active escalation OR pending Window 1 persistence
+    # Stale evidence cannot sustain escalation or leave Window 1 armed indefinitely while non-confirming packets arrive.
+    if state.last_confirmed_anomalous_time is not None and (
+        state.is_escalated or state.consecutive_anomalous_windows > 0
+    ):
         evidence_gap_sec = (ts - state.last_confirmed_anomalous_time).total_seconds()
         if evidence_gap_sec > MAX_STALE_GAP_SECONDS:
+            was_escalated = state.is_escalated
             state.reset(
-                f"Behavioral escalation expired: no confirming anomalous evidence for {evidence_gap_sec:.1f}s "
-                f"(threshold {MAX_STALE_GAP_SECONDS}s)"
+                f"Behavioral evidence expired: no confirming anomalous evidence for {evidence_gap_sec:.1f}s "
+                f"(threshold {MAX_STALE_GAP_SECONDS}s)",
+                clear_active_alert=False,
             )
-            return False, None
+            if was_escalated:
+                return False, None
 
     # 4. Missing or errored ML evaluation
     if not ml_eval or not isinstance(ml_eval, dict):
-        if state.is_escalated:
+        if state.is_escalated or state.consecutive_anomalous_windows > 0:
             state.consecutive_ml_errors += 1
             if state.consecutive_ml_errors >= MAX_CONSECUTIVE_ML_ERRORS:
                 state.reset(
-                    f"Behavioral escalation reset: ML inference missing for {state.consecutive_ml_errors} consecutive readings"
+                    f"Behavioral escalation reset: ML inference missing for {state.consecutive_ml_errors} consecutive readings",
+                    clear_active_alert=False,
                 )
                 return False, None
         return state.is_escalated, state.escalation_reason
@@ -153,14 +181,15 @@ def evaluate_behavioral_escalation(
     engine_status = ml_eval.get("engine_status")
     evidence_status = ml_eval.get("evidence_status")
 
-    if engine_status != "ACTIVE" or evidence_status == "ERROR":
-        # Engine error or timeout - do not escalate; track consecutive errors if already escalated
-        if state.is_escalated:
+    if engine_status != "ACTIVE" or evidence_status == EvaluationStatus.ERROR.value:
+        # Engine error or timeout - do not escalate; track consecutive errors while escalated or pending
+        if state.is_escalated or state.consecutive_anomalous_windows > 0:
             state.consecutive_ml_errors += 1
             if state.consecutive_ml_errors >= MAX_CONSECUTIVE_ML_ERRORS:
                 state.reset(
                     f"Behavioral escalation reset: ML inference errored ({engine_status}/{evidence_status}) "
-                    f"for {state.consecutive_ml_errors} consecutive readings"
+                    f"for {state.consecutive_ml_errors} consecutive readings",
+                    clear_active_alert=False,
                 )
                 return False, None
         return state.is_escalated, state.escalation_reason
@@ -171,7 +200,8 @@ def evaluate_behavioral_escalation(
     # 5. Safe-Area Policy: movement inside designated safe area is suppressed from emergency escalation
     safe_area_state = str(ml_eval.get("safe_area_state") or "").upper()
     if safe_area_state == "INSIDE_SAFE_AREA":
-        state.reset("Movement is contained within designated safe area")
+        state.reset("Movement is contained within designated safe area", clear_active_alert=False)
+        state.recovery_confirmed = True
         return False, None
 
     # Extract heart rate evidence for physiological corroboration
@@ -180,10 +210,17 @@ def evaluate_behavioral_escalation(
     hr_bpm = hr_ev.get("current_hr_bpm") if hr_ev else None
     hr_z = hr_ev.get("z_score") if hr_ev else None
 
-    # 6. Check if a distinct window completed
-    window_id = ml_eval.get("window_id")
-    if evidence_status != "WINDOW_EVALUATED" or not window_id:
-        # Intermediate point while window is accumulating; maintain current status without incrementing
+    # 6. Check if a genuinely newly evaluated window completed (ignore carried-forward continuity payloads)
+    window_id = ml_eval.get("source_window_id") or ml_eval.get("window_id")
+    eval_status = ml_eval.get("evaluation_status")
+    if (
+        evidence_status != EvaluationStatus.WINDOW_EVALUATED.value
+        or (eval_status is not None and eval_status != EvaluationStatus.WINDOW_EVALUATED.value)
+        or ml_eval.get("is_carried_forward") is True
+        or ml_eval.get("is_fresh_evaluation") is False
+        or not window_id
+    ):
+        # Intermediate point while window is accumulating or carried forward; maintain current status
         return state.is_escalated, state.escalation_reason
 
     if window_id == state.last_evaluated_window_id:
@@ -202,6 +239,7 @@ def evaluate_behavioral_escalation(
 
     # 7. Evaluate behavioral indicator, confidence, and physiological corroboration
     if pattern in SUPPORTED_ANOMALOUS_PATTERNS and conf >= MIN_BEHAVIORAL_CONFIDENCE:
+        state.recovery_confirmed = False
         state.consecutive_anomalous_windows += 1
         state.last_pattern = pattern
         state.last_confidence = conf
@@ -277,5 +315,14 @@ def evaluate_behavioral_escalation(
 
     else:
         # Normal behavior, lapping, dwell / insufficient evidence, or weak confidence: reset counter
-        state.reset(f"Observed pattern '{pattern}' (confidence: {conf:.2f}) does not meet anomalous persistence criteria")
+        raw_indicator = ml_eval.get("behavioral_indicator")
+        confirmed_normal_recovery = (
+            raw_indicator is not None
+            and str(raw_indicator).upper() in {"NORMAL", "LAPPING"}
+        )
+        state.reset(
+            f"Observed pattern '{pattern}' (confidence: {conf:.2f}) does not meet anomalous persistence criteria",
+            clear_active_alert=False,
+        )
+        state.recovery_confirmed = confirmed_normal_recovery
         return False, None

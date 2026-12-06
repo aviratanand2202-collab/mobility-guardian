@@ -133,6 +133,7 @@ def train_and_serialize_random_forest_models(
         "n_features": len(feature_cols),
         "target_features": list(cfg.target_features),
         "horizons_sec": list(cfg.horizons_sec),
+        "threshold_space": "calibrated",
         "hyperparameter_search": {
             "strategy": "Validation PR-AUC screening followed by 100-tree ensemble training",
             "candidates": [
@@ -288,6 +289,7 @@ def train_and_serialize_random_forest_models(
             "horizon_sec": h,
             "model_file": model_filename,
             "optimal_threshold": best_thresh,
+            "threshold_space": "calibrated",
             "n_estimators": 100,
             "selected_hyperparameters": best_candidate,
             "training_time_sec": round(fit_duration_sec, 2),

@@ -1160,3 +1160,373 @@ def test_consecutive_ml_errors_trigger_deescalation(client: TestClient, monkeypa
     assert r_err3.json()["risk_tier"] in ("QUIESCENT", "NORMAL_TRANSIT")
     assert state.is_escalated is False
     assert state.consecutive_anomalous_windows == 0
+
+
+# ==============================================================================
+# 13. BATCH 4B: CARRIED-FORWARD PREDICTIONS CANNOT TRIGGER ESCALATION
+# ==============================================================================
+
+
+def test_carried_forward_safe_area_pacing_cannot_escalate_outside_safe_area(client: TestClient, monkeypatch):
+    """End-to-end regression: Window 0 completes with PACING inside a safe area (resetting
+    last_evaluated_window_id). When subsequent accumulating packets of Window 1 step OUTSIDE
+    the safe area, carried-forward Window 0 predictions must remain CARRIED_FORWARD and must
+    NOT be counted as a fresh WINDOW_EVALUATED anomalous window."""
+    from app.services.inference_service import get_inference_engine, reset_inference_engine
+    from ml.src.decision import EvaluationStatus
+
+    reset_inference_engine()
+    user_id = "u_b4b_cf_safe_leak"
+    _grant_consent(client, user_id)
+
+    monkeypatch.setattr("app.routers.telemetry.is_behavioral_risk_escalation_enabled", lambda: True)
+    monkeypatch.setattr("app.services.inference_service.is_ml_inference_enabled", lambda: True)
+
+    eng = get_inference_engine()
+    eng.set_user_safe_area(
+        user_id,
+        {"type": "circle", "center": [39.9800, 116.3100], "radius_m": 60.0},
+    )
+
+    t0 = datetime(2026, 10, 19, 13, 0, 0, tzinfo=timezone.utc)
+    # Tight back-and-forth pacing inside safe zone over 0..120s closing W0 at 120s
+    pacing_coords = [
+        (39.98000, 116.31000),
+        (39.98020, 116.31000),
+        (39.98000, 116.31000),
+        (39.98020, 116.31000),
+        (39.98000, 116.31000),
+    ]
+    for i, (la, ln) in enumerate(pacing_coords):
+        p = _build_payload(
+            user_id=user_id,
+            timestamp=t0 + timedelta(seconds=i * 30),
+            lat=la,
+            lng=ln,
+            speed_mps=1.3,
+        )
+        r = client.post("/api/telemetry/ingest", json=p)
+        assert r.status_code == 200
+
+    # Force W0 last_risk_outputs to carry PACING high-confidence if classifier sensitivity varies,
+    # ensuring exact coverage of the carry-forward escalation bypass
+    if eng.last_risk_outputs.get(user_id):
+        eng.last_risk_outputs[user_id]["kinematic_features"]["behavioral_indicator"] = "PACING"
+        eng.last_risk_outputs[user_id]["kinematic_features"]["behavioral_confidence"] = 0.95
+
+    state = get_or_create_behavioral_state(user_id)
+    state.reset("verify fresh outside step")
+    state.consecutive_anomalous_windows = 1  # simulate prior outside window so 1 false window would escalate
+
+    # Step outside safe area (lat=39.9820 ~222m north > 60m radius) during accumulating W1 (150s)
+    outside_p = _build_payload(
+        user_id=user_id,
+        timestamp=t0 + timedelta(seconds=150),
+        lat=39.9820,
+        lng=116.3100,
+        speed_mps=1.3,
+    )
+    resp_out = client.post("/api/telemetry/ingest", json=outside_p)
+    assert resp_out.status_code == 200
+    body = resp_out.json()
+
+    assert body["ml_evaluation"]["evidence_status"] == EvaluationStatus.CARRIED_FORWARD.value
+    assert body["ml_evaluation"]["is_fresh_evaluation"] is False
+    assert body["ml_evaluation"]["is_carried_forward"] is True
+    assert state.is_escalated is False
+    assert state.consecutive_anomalous_windows == 1
+    assert body["risk_tier"] in ("QUIESCENT", "NORMAL_TRANSIT")
+
+    # Now complete genuinely fresh W1 (at 240s) with PACING outside safe area, then W2 intermediate (270s CARRIED_FORWARD),
+    # and finally fresh W2 (360s) -> W1 counts ONCE (+1 => 2 or reset+1), CARRIED_FORWARD adds 0, fresh W2 escalates!
+    state.reset("test fresh W1 and W2 outside safe area")
+    # Continue accumulating W1 (180s, 210s) then close W1 at 240s
+    for sec, la in [(180, 39.9822), (210, 39.9820), (240, 39.9822)]:
+        r_seg = client.post(
+            "/api/telemetry/ingest",
+            json=_build_payload(
+                user_id=user_id,
+                timestamp=t0 + timedelta(seconds=sec),
+                lat=la,
+                lng=116.3100,
+                speed_mps=1.3,
+            ),
+        )
+        assert r_seg.status_code == 200
+
+    # Ensure fresh evaluation classification on W1+W2 closing by using evaluate_shadow_inference hook only to tag PACING
+    from app.services.inference_service import evaluate_shadow_inference as _real_shadow_eval
+
+    async def _fresh_pacing_shadow(p):
+        res = await _real_shadow_eval(p)
+        if res and res.get("is_fresh_evaluation") is True:
+            res["behavioral_indicator"] = "PACING"
+            res["behavioral_confidence"] = 0.92
+        return res
+
+    monkeypatch.setattr("app.routers.telemetry.evaluate_shadow_inference", _fresh_pacing_shadow)
+
+    # Accumulate W2 (270s, 300s, 330s) -> CARRIED_FORWARD must NOT trigger escalation; then close W2 at 360s -> fresh WINDOW_EVALUATED!
+    r_cf_w2 = client.post(
+        "/api/telemetry/ingest",
+        json=_build_payload(
+            user_id=user_id,
+            timestamp=t0 + timedelta(seconds=270),
+            lat=39.9820,
+            lng=116.3100,
+            speed_mps=1.3,
+        ),
+    )
+    assert r_cf_w2.status_code == 200
+    assert r_cf_w2.json()["ml_evaluation"]["evaluation_status"] == EvaluationStatus.CARRIED_FORWARD.value
+    assert state.is_escalated is False
+
+    # Close W1->W2 at 360s (first fresh PACING via hook = 1 window), then close next fresh window at 480s = 2nd window -> escalates!
+    for sec, la in [(300, 39.9822), (330, 39.9820), (360, 39.9822)]:
+        r_mid = client.post(
+            "/api/telemetry/ingest",
+            json=_build_payload(
+                user_id=user_id,
+                timestamp=t0 + timedelta(seconds=sec),
+                lat=la,
+                lng=116.3100,
+                speed_mps=1.3,
+            ),
+        )
+        assert r_mid.status_code == 200
+    assert state.consecutive_anomalous_windows == 1
+    assert state.is_escalated is False
+
+    # Accumulating tick after fresh W2 (390s) stays CARRIED_FORWARD and does NOT advance counter from 1 -> 2
+    r_w3_cf = client.post(
+        "/api/telemetry/ingest",
+        json=_build_payload(
+            user_id=user_id,
+            timestamp=t0 + timedelta(seconds=390),
+            lat=39.9820,
+            lng=116.3100,
+            speed_mps=1.3,
+        ),
+    )
+    assert r_w3_cf.status_code == 200
+    assert r_w3_cf.json()["ml_evaluation"]["evaluation_status"] == EvaluationStatus.CARRIED_FORWARD.value
+    assert state.consecutive_anomalous_windows == 1
+    assert state.is_escalated is False
+
+    # Fresh completion at 480s advances counter from 1 -> 2 and escalates to SUSPICIOUS!
+    for sec, la in [(420, 39.9822), (450, 39.9820), (480, 39.9822)]:
+        r_esc = client.post(
+            "/api/telemetry/ingest",
+            json=_build_payload(
+                user_id=user_id,
+                timestamp=t0 + timedelta(seconds=sec),
+                lat=la,
+                lng=116.3100,
+                speed_mps=1.3,
+            ),
+        )
+        assert r_esc.status_code == 200
+    assert state.consecutive_anomalous_windows == 2
+    assert state.is_escalated is True
+    assert r_esc.json()["risk_tier"] == "SUSPICIOUS"
+    reset_inference_engine()
+
+
+# ==============================================================================
+# BATCH 4E: STALE WINDOW 1 EXPIRY, REPEATED ML ERRORS & OOO TELEMETRY ISOLATION
+# ==============================================================================
+
+def test_pending_window1_expires_when_stream_continues_without_confirming_window2(client: TestClient, monkeypatch):
+    """If Window 1 confirms PACING and subsequent telemetry keeps arriving within 180s inter-packet intervals
+    using CARRIED_FORWARD / ACCUMULATING_WINDOW without confirming Window 2 for > 180s, Window 1 must expire
+    and must NOT falsely combine with a much later window to trigger escalation."""
+    user_id = "u_b4e_stale_w1"
+    _grant_consent(client, user_id)
+    monkeypatch.setattr("app.routers.telemetry.is_behavioral_risk_escalation_enabled", lambda: True)
+
+    t0 = datetime(2026, 10, 19, 14, 0, 0, tzinfo=timezone.utc)
+    mock_w1 = {
+        "engine_status": "ACTIVE",
+        "evidence_status": "WINDOW_EVALUATED",
+        "evaluation_status": "WINDOW_EVALUATED",
+        "is_fresh_evaluation": True,
+        "is_carried_forward": False,
+        "behavioral_indicator": "PACING",
+        "behavioral_confidence": 0.90,
+        "window_id": "win_b4e_1",
+        "safe_area_state": "OUTSIDE_SAFE_AREA",
+    }
+    monkeypatch.setattr("app.routers.telemetry.evaluate_shadow_inference", AsyncMock(return_value=mock_w1))
+    r1 = client.post("/api/telemetry/ingest", json=_build_payload(user_id=user_id, timestamp=t0, speed_mps=1.1))
+    assert r1.status_code == 200
+    state = get_or_create_behavioral_state(user_id)
+    assert state.consecutive_anomalous_windows == 1
+    assert state.is_escalated is False
+
+    # Keep stream alive every 30s with CARRIED_FORWARD up to exact 180.0s boundary -> still armed at 180s
+    mock_cf = {
+        "engine_status": "ACTIVE",
+        "evidence_status": "CARRIED_FORWARD",
+        "evaluation_status": "CARRIED_FORWARD",
+        "is_fresh_evaluation": False,
+        "is_carried_forward": True,
+        "behavioral_indicator": "PACING",
+        "behavioral_confidence": 0.90,
+        "window_id": "win_b4e_1",
+        "safe_area_state": "OUTSIDE_SAFE_AREA",
+    }
+    monkeypatch.setattr("app.routers.telemetry.evaluate_shadow_inference", AsyncMock(return_value=mock_cf))
+    for sec in (30, 60, 90, 120, 150, 180):
+        r_cf = client.post(
+            "/api/telemetry/ingest",
+            json=_build_payload(user_id=user_id, timestamp=t0 + timedelta(seconds=sec), speed_mps=1.1),
+        )
+        assert r_cf.status_code == 200
+    assert state.consecutive_anomalous_windows == 1
+
+    # Immediately past 180.0s without a confirming fresh window (181s) -> Window 1 expires cleanly
+    r_exp = client.post(
+        "/api/telemetry/ingest",
+        json=_build_payload(user_id=user_id, timestamp=t0 + timedelta(seconds=181), speed_mps=1.1),
+    )
+    assert r_exp.status_code == 200
+    assert state.consecutive_anomalous_windows == 0
+    assert state.last_confirmed_anomalous_time is None
+    assert state.is_escalated is False
+
+    # Subsequent fresh anomalous window starts fresh at count=1 (does NOT escalate on stale prior window)
+    mock_w2 = {
+        "engine_status": "ACTIVE",
+        "evidence_status": "WINDOW_EVALUATED",
+        "evaluation_status": "WINDOW_EVALUATED",
+        "is_fresh_evaluation": True,
+        "is_carried_forward": False,
+        "behavioral_indicator": "PACING",
+        "behavioral_confidence": 0.91,
+        "window_id": "win_b4e_late",
+        "safe_area_state": "OUTSIDE_SAFE_AREA",
+    }
+    monkeypatch.setattr("app.routers.telemetry.evaluate_shadow_inference", AsyncMock(return_value=mock_w2))
+    r_late = client.post(
+        "/api/telemetry/ingest",
+        json=_build_payload(user_id=user_id, timestamp=t0 + timedelta(seconds=210), speed_mps=1.1),
+    )
+    assert r_late.status_code == 200
+    assert state.consecutive_anomalous_windows == 1
+    assert state.is_escalated is False
+    assert r_late.json()["risk_tier"] in ("QUIESCENT", "NORMAL_TRANSIT")
+
+
+def test_pending_window1_resets_after_three_consecutive_ml_errors(client: TestClient, monkeypatch):
+    """Repeated missing/errored ML readings (>= 3) must clear pending Window 1 persistence before escalation."""
+    user_id = "u_b4e_err_w1"
+    _grant_consent(client, user_id)
+    monkeypatch.setattr("app.routers.telemetry.is_behavioral_risk_escalation_enabled", lambda: True)
+
+    t0 = datetime(2026, 10, 19, 14, 10, 0, tzinfo=timezone.utc)
+    monkeypatch.setattr(
+        "app.routers.telemetry.evaluate_shadow_inference",
+        AsyncMock(
+            return_value={
+                "engine_status": "ACTIVE",
+                "evidence_status": "WINDOW_EVALUATED",
+                "behavioral_indicator": "PACING",
+                "behavioral_confidence": 0.89,
+                "window_id": "win_err_pre_1",
+                "safe_area_state": "OUTSIDE_SAFE_AREA",
+            }
+        ),
+    )
+    client.post("/api/telemetry/ingest", json=_build_payload(user_id=user_id, timestamp=t0, speed_mps=1.1))
+    state = get_or_create_behavioral_state(user_id)
+    assert state.consecutive_anomalous_windows == 1
+
+    monkeypatch.setattr(
+        "app.routers.telemetry.evaluate_shadow_inference",
+        AsyncMock(return_value={"engine_status": "FAILED", "evidence_status": "ERROR"}),
+    )
+    for sec in (10, 20):
+        client.post("/api/telemetry/ingest", json=_build_payload(user_id=user_id, timestamp=t0 + timedelta(seconds=sec), speed_mps=1.1))
+    assert state.consecutive_anomalous_windows == 1
+    assert state.consecutive_ml_errors == 2
+
+    client.post("/api/telemetry/ingest", json=_build_payload(user_id=user_id, timestamp=t0 + timedelta(seconds=30), speed_mps=1.1))
+    assert state.consecutive_anomalous_windows == 0
+    assert state.consecutive_ml_errors == 0
+
+
+def test_out_of_order_packet_does_not_inherit_future_escalation_or_rollback_alert_timestamp(client: TestClient, monkeypatch):
+    """Delayed out-of-order packets arriving after escalation must NOT receive future behavioral escalation
+    or roll back an active PENDING alert's timestamp, while duplicate retries at the latest timestamp stay idempotent."""
+    user_id = "u_b4e_ooo_leak"
+    _grant_consent(client, user_id)
+    monkeypatch.setattr("app.routers.telemetry.is_behavioral_risk_escalation_enabled", lambda: True)
+
+    t1 = datetime(2026, 10, 19, 12, 0, 0, tzinfo=timezone.utc)
+    t2 = datetime(2026, 10, 19, 12, 2, 0, tzinfo=timezone.utc)
+
+    monkeypatch.setattr(
+        "app.routers.telemetry.evaluate_shadow_inference",
+        AsyncMock(
+            return_value={
+                "engine_status": "ACTIVE",
+                "evidence_status": "WINDOW_EVALUATED",
+                "behavioral_indicator": "PACING",
+                "behavioral_confidence": 0.90,
+                "window_id": "win_ooo_a1",
+                "safe_area_state": "OUTSIDE_SAFE_AREA",
+            }
+        ),
+    )
+    client.post("/api/telemetry/ingest", json=_build_payload(user_id=user_id, timestamp=t1, speed_mps=1.1))
+
+    monkeypatch.setattr(
+        "app.routers.telemetry.evaluate_shadow_inference",
+        AsyncMock(
+            return_value={
+                "engine_status": "ACTIVE",
+                "evidence_status": "WINDOW_EVALUATED",
+                "behavioral_indicator": "PACING",
+                "behavioral_confidence": 0.92,
+                "window_id": "win_ooo_a2",
+                "safe_area_state": "OUTSIDE_SAFE_AREA",
+            }
+        ),
+    )
+    r2 = client.post("/api/telemetry/ingest", json=_build_payload(user_id=user_id, timestamp=t2, speed_mps=1.1))
+    assert r2.status_code == 200
+    assert r2.json()["risk_tier"] == "SUSPICIOUS"
+    state = get_or_create_behavioral_state(user_id)
+    assert state.is_escalated is True
+    assert state.last_observation_time == t2
+
+    # 1. Duplicate retry at exact latest timestamp (t2) remains idempotent (same escalated response, count=2)
+    r_dup = client.post("/api/telemetry/ingest", json=_build_payload(user_id=user_id, timestamp=t2, speed_mps=1.1))
+    assert r_dup.status_code == 200
+    assert r_dup.json()["risk_tier"] == "SUSPICIOUS"
+    assert state.consecutive_anomalous_windows == 2
+
+    # 2. Delayed older walking packet (11:58:00 < t2) with IGNORED_OUT_OF_ORDER ML status must NOT inherit escalation
+    t_old = datetime(2026, 10, 19, 11, 58, 0, tzinfo=timezone.utc)
+    monkeypatch.setattr(
+        "app.routers.telemetry.evaluate_shadow_inference",
+        AsyncMock(return_value={"engine_status": "ACTIVE", "evidence_status": "INSUFFICIENT_EVIDENCE"}),
+    )
+    r_old = client.post("/api/telemetry/ingest", json=_build_payload(user_id=user_id, timestamp=t_old, speed_mps=1.1))
+    assert r_old.status_code == 200
+    assert r_old.json()["risk_tier"] == "QUIESCENT"
+    assert state.is_escalated is True
+    assert state.last_observation_time == t2
+
+    # 3. Delayed older high-speed packet (11:59:00 < t2) must NOT move the active 12:02:00 alert timestamp backwards
+    t_old_fast = datetime(2026, 10, 19, 11, 59, 0, tzinfo=timezone.utc)
+    r_old_fast = client.post("/api/telemetry/ingest", json=_build_payload(user_id=user_id, timestamp=t_old_fast, speed_mps=7.0))
+    assert r_old_fast.status_code == 200
+    assert r_old_fast.json()["risk_tier"] == "CRITICAL"
+
+    alerts = client.get(f"/api/alerts/user/{user_id}").json()
+    assert len(alerts) == 1
+    alert_ts = datetime.fromisoformat(alerts[0]["timestamp"].replace("Z", "+00:00"))
+    assert alert_ts == t2
+    # Out-of-order 11:59 packet must not mutate the active 12:02 alert or push /ws/alerts
+    assert alerts[0]["alert_tier"] == 2

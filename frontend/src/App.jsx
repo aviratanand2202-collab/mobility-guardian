@@ -3,8 +3,24 @@ import CaregiverDashboard from './components/caregiver/CaregiverDashboard'
 import TechnicalDashboard from './components/technical/TechnicalDashboard'
 import CompanionInvitePortal from './components/companion/CompanionInvitePortal'
 import ModelComparisonDashboard from './components/modelComparison/ModelComparisonDashboard'
+import LoginView from './components/auth/LoginView'
+import {
+  getAccessToken,
+  installAuthFetchWrapper,
+  refreshAuthSession,
+  setAccessToken,
+} from './api/authFetch'
+import { createWsReconnectController } from './api/wsReconnect'
 
 export default function App() {
+  const [authRequired, setAuthRequired] = useState(true)
+  const [authChecked, setAuthChecked] = useState(false)
+  const [devSimulationEnabled, setDevSimulationEnabled] = useState(false)
+  const [publicRegistrationEnabled, setPublicRegistrationEnabled] = useState(false)
+  const [currentUser, setCurrentUser] = useState(null)
+  const authRequiredRef = useRef(true)
+  const currentUserRef = useRef(null)
+
   const [activeView, setActiveView] = useState('caregiver')
   const [userId, setUserId] = useState('test_user_000')
   const [isConnected, setIsConnected] = useState(false)
@@ -45,35 +61,157 @@ export default function App() {
 
   // Active user ref and abort controller to prevent race conditions on user switch
   const activeUserRef = useRef(userId)
+  const loadedUserRef = useRef((userId || '').trim())
   const alertFetchAbortControllerRef = useRef(null)
+  const latestWearableRef = useRef(null)
+  const latestRiskTsRef = useRef(null)
+  const connectEpochRef = useRef(0)
 
-  // Refs to hold WebSocket instances
+  // Refs to hold WebSocket instances and coordinated reconnect controller
   const riskSocketRef = useRef(null)
   const alertSocketRef = useRef(null)
+  const wsControllerRef = useRef(null)
+  const getWsController = () => {
+    if (!wsControllerRef.current) {
+      wsControllerRef.current = createWsReconnectController()
+    }
+    return wsControllerRef.current
+  }
 
-  // Clean up sockets on unmount
+  // Clear all sensitive patient state on logout or session expiry
+  const clearAllPatientState = () => {
+    latestRiskTsRef.current = null
+    latestWearableRef.current = null
+    setCurrentLocation(null)
+    setLocationHistory([])
+    setTrailMetadata([])
+    setHistoryEntries([])
+    setRiskMessages([])
+    setAlertMessages([])
+    setAlertsError(null)
+    setHistoryError(null)
+    setPatientStatus(null)
+    setLatestWearable(null)
+    setSafeZones([])
+  }
+
+  const handleAuthSuccess = (authPayload) => {
+    setAccessToken(authPayload.access_token)
+    const usr = authPayload.user || null
+    currentUserRef.current = usr
+    setCurrentUser(usr)
+    if (usr?.role === 'technical') {
+      setActiveView('comparison')
+    } else if (usr?.role === 'patient') {
+      setActiveView('caregiver')
+      setUserId(usr.user_id)
+    } else if (usr?.role === 'caregiver') {
+      setActiveView('caregiver')
+      if (Array.isArray(usr.assigned_patients) && usr.assigned_patients.length > 0) {
+        setUserId(usr.assigned_patients[0].patient_id)
+      }
+    }
+  }
+
+  const handleLogout = async () => {
+    try {
+      await fetch('/api/auth/logout', { method: 'POST', credentials: 'include' })
+    } catch {
+      // Ignore network error during local teardown
+    }
+    setAccessToken(null)
+    currentUserRef.current = null
+    setCurrentUser(null)
+    disconnectSockets()
+    clearAllPatientState()
+  }
+
+  // Bootstrap runtime capabilities, auth wrapper, and silent refresh session once on mount
+  useEffect(() => {
+    installAuthFetchWrapper(() => {
+      setAccessToken(null)
+      currentUserRef.current = null
+      setCurrentUser(null)
+      disconnectSockets()
+      clearAllPatientState()
+    })
+
+    let cancelled = false
+    const bootstrapAuth = async () => {
+      let reqAuth = true
+      let devSim = false
+      let pubReg = false
+      try {
+        const capRes = await fetch('/api/auth/capabilities')
+        if (capRes.ok) {
+          const capData = await capRes.json()
+          reqAuth = Boolean(capData.auth_required)
+          devSim = Boolean(capData.dev_simulation_enabled)
+          pubReg = Boolean(capData.public_registration_enabled)
+        }
+      } catch {
+        reqAuth = true
+        devSim = false
+        pubReg = false
+      }
+      if (cancelled) return
+      authRequiredRef.current = reqAuth
+      setAuthRequired(reqAuth)
+      setDevSimulationEnabled(devSim)
+      setPublicRegistrationEnabled(pubReg)
+
+      if (reqAuth) {
+        const refreshed = await refreshAuthSession()
+        if (!cancelled && refreshed?.user) {
+          handleAuthSuccess(refreshed)
+        }
+      }
+      if (!cancelled) {
+        setAuthChecked(true)
+      }
+    }
+    bootstrapAuth()
+    return () => {
+      cancelled = true
+    }
+  }, [])
+
+  // Clean up sockets and pending reconnect timers on unmount
   useEffect(() => {
     return () => {
+      getWsController().cancel({ manual: true, unmount: true })
       disconnectSockets()
     }
   }, [])
 
-  const disconnectSockets = () => {
-    console.info('[Dashboard] disconnectSockets() executing: closing sockets and setting isConnected=false')
+  const closeActiveSocketsOnly = () => {
     if (alertFetchAbortControllerRef.current) {
       alertFetchAbortControllerRef.current.abort()
       alertFetchAbortControllerRef.current = null
     }
     if (riskSocketRef.current) {
+      riskSocketRef.current.onopen = null
+      riskSocketRef.current.onmessage = null
+      riskSocketRef.current.onerror = null
       riskSocketRef.current.onclose = null
       riskSocketRef.current.close()
       riskSocketRef.current = null
     }
     if (alertSocketRef.current) {
+      alertSocketRef.current.onopen = null
+      alertSocketRef.current.onmessage = null
+      alertSocketRef.current.onerror = null
       alertSocketRef.current.onclose = null
       alertSocketRef.current.close()
       alertSocketRef.current = null
     }
+  }
+
+  const disconnectSockets = () => {
+    console.info('[Dashboard] disconnectSockets() executing: closing sockets and setting isConnected=false')
+    connectEpochRef.current += 1
+    getWsController().cancel({ manual: true })
+    closeActiveSocketsOnly()
     setRiskWsStatus('disconnected')
     setAlertWsStatus('disconnected')
     setIsConnected(false)
@@ -85,124 +223,291 @@ export default function App() {
     console.info('[Dashboard] disconnectSockets() complete.')
   }
 
-  const connectSockets = (targetUserId) => {
+  const openStreamSession = (targetUserId, { isReconnect = false } = {}) => {
     if (!targetUserId || !targetUserId.trim()) return
 
     const trimmedUser = targetUserId.trim()
     activeUserRef.current = trimmedUser
 
-    disconnectSockets()
-    setRiskMessages([])
+    closeActiveSocketsOnly()
+    const myEpoch = ++connectEpochRef.current
+    const { epoch: sessionEpoch } = getWsController().beginSession(trimmedUser, { isReconnect })
     setIsConnected(true)
     setRiskWsStatus('connecting')
     setAlertWsStatus('connecting')
 
-    // Connect via Vite dev proxy host (window.location.host, typically localhost:5173)
     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
     const host = window.location.host || 'localhost:5173'
+    const riskUrl = `${protocol}//${host}/ws/risk/${encodeURIComponent(trimmedUser)}`
+    const alertsUrl = `${protocol}//${host}/ws/alerts/${encodeURIComponent(trimmedUser)}`
 
-    const riskUrl = `${protocol}//${host}/ws/risk/${trimmedUser}`
-    const alertsUrl = `${protocol}//${host}/ws/alerts/${trimmedUser}`
-
-    // 1. Risk WebSocket
-    const riskWs = new WebSocket(riskUrl)
-    riskSocketRef.current = riskWs
-
-    riskWs.onopen = () => {
-      setRiskWsStatus('open')
-    }
-    riskWs.onmessage = (event) => {
-      try {
-        const payload = JSON.parse(event.data)
-        setRiskMessages((prev) => [payload, ...prev].slice(0, 20))
-
-        // Update wearable biometrics state if present in RiskScoreOutput
-        if (payload.wearable_metrics) {
-          setLatestWearable(payload.wearable_metrics)
-        }
-
-        // Update spatial tracking state if location is present in RiskScoreOutput
-        if (payload.location && payload.location.lat != null && payload.location.lng != null) {
-          const loc = { lat: payload.location.lat, lng: payload.location.lng }
-          setCurrentLocation(loc)
-          setLocationHistory((prev) => {
-            if (prev.length > 0) {
-              const last = prev[prev.length - 1]
-              const dLat = Math.abs(last[0] - loc.lat)
-              const dLng = Math.abs(last[1] - loc.lng)
-              if (dLat > 0.45 || dLng > 0.45) {
-                return [[loc.lat, loc.lng]]
-              }
+    const scheduleTransientReconnect = (stream, closeEv) => {
+      getWsController().handleClose(sessionEpoch, stream, closeEv, {
+        authRequired: authRequiredRef.current,
+        hasSession: Boolean(currentUserRef.current),
+        onRevoked1008: (closeEv) => {
+          closeActiveSocketsOnly()
+          setRiskWsStatus('closed')
+          setAlertWsStatus('closed')
+          setIsConnected(false)
+          if (closeEv?.code === 1008 && activeUserRef.current === trimmedUser) {
+            setAlertMessages([])
+            setSafeZones([])
+            setLatestWearable(null)
+            if ((closeEv?.reason || '').toLowerCase().includes('consent')) {
+              setPatientStatus((prev) => (prev ? { ...prev, isConsented: false } : { exists: true, isConsented: false }))
             }
-            return [...prev, [loc.lat, loc.lng]].slice(-30)
+          }
+        },
+        onScheduleReconnect: (patientId) => {
+          if (activeUserRef.current !== patientId) return
+          openStreamSession(patientId, { isReconnect: true })
+        },
+        onExhausted: () => {
+          closeActiveSocketsOnly()
+          setIsConnected(false)
+        },
+      })
+    }
+
+    ;(async () => {
+      let riskTicket = null
+      let alertTicket = null
+      let authRevokedOnTicket = false
+      if (authRequiredRef.current) {
+        try {
+          const [rTkRes, aTkRes] = await Promise.all([
+            fetch('/api/auth/ws-ticket', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ patient_id: trimmedUser, stream: 'risk' }),
+            }),
+            fetch('/api/auth/ws-ticket', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ patient_id: trimmedUser, stream: 'alerts' }),
+            }),
+          ])
+          if (rTkRes.status === 401 || rTkRes.status === 403 || aTkRes.status === 401 || aTkRes.status === 403) {
+            authRevokedOnTicket = true
+          }
+          if (rTkRes.ok) riskTicket = (await rTkRes.json())?.ticket || null
+          if (aTkRes.ok) alertTicket = (await aTkRes.json())?.ticket || null
+        } catch (err) {
+          console.warn('Failed to acquire WS handshake tickets:', err)
+        }
+        if (
+          connectEpochRef.current !== myEpoch ||
+          getWsController().getState().epoch !== sessionEpoch ||
+          activeUserRef.current !== trimmedUser
+        ) {
+          return
+        }
+        if (!riskTicket || !alertTicket) {
+          setRiskWsStatus('error')
+          setAlertWsStatus('error')
+          if (authRevokedOnTicket) {
+            getWsController().cancel({ manual: true })
+            setIsConnected(false)
+          } else {
+            getWsController().scheduleRetryFromTransientError(sessionEpoch, {
+              authRequired: authRequiredRef.current,
+              hasSession: Boolean(currentUserRef.current),
+              onScheduleReconnect: (patientId) => {
+                if (activeUserRef.current !== patientId) return
+                openStreamSession(patientId, { isReconnect: true })
+              },
+              onExhausted: () => setIsConnected(false),
+            })
+          }
+          return
+        }
+      }
+      if (
+        connectEpochRef.current !== myEpoch ||
+        getWsController().getState().epoch !== sessionEpoch ||
+        activeUserRef.current !== trimmedUser
+      ) {
+        return
+      }
+
+      const finalRiskUrl = riskTicket ? `${riskUrl}?ticket=${encodeURIComponent(riskTicket)}` : riskUrl
+      const finalAlertsUrl = alertTicket ? `${alertsUrl}?ticket=${encodeURIComponent(alertTicket)}` : alertsUrl
+
+      const refreshAfterReconnect = (patientId) => {
+        fetchHistory(patientId)
+        fetchAlerts(patientId)
+        refreshSafeZones(patientId)
+      }
+
+      // 1. Risk WebSocket
+      const riskWs = new WebSocket(finalRiskUrl)
+      riskSocketRef.current = riskWs
+
+      riskWs.onopen = () => {
+        const keep = getWsController().markOpen(sessionEpoch, 'risk', {
+          onReconnectOpened: refreshAfterReconnect,
+        })
+        if (!keep) {
+          riskWs.close()
+          return
+        }
+        setRiskWsStatus('open')
+      }
+      riskWs.onmessage = (event) => {
+        try {
+          if (activeUserRef.current !== trimmedUser) return
+          const payload = JSON.parse(event.data)
+          if (payload.user_id && payload.user_id !== trimmedUser) return
+
+          const payloadMs = payload.timestamp ? Date.parse(payload.timestamp) : NaN
+          const prevHeadMs = latestRiskTsRef.current
+          // Reject out-of-order live WS telemetry older than the newest accepted reading
+          if (Number.isFinite(payloadMs) && prevHeadMs != null && payloadMs < prevHeadMs) {
+            return
+          }
+          const isDupTimestamp = Number.isFinite(payloadMs) && prevHeadMs != null && payloadMs === prevHeadMs
+          if (Number.isFinite(payloadMs)) {
+            latestRiskTsRef.current = payloadMs
+          }
+
+          setRiskMessages((prev) => {
+            if (isDupTimestamp && prev.length > 0) {
+              return [payload, ...prev.slice(1)]
+            }
+            return [payload, ...prev].slice(0, 20)
           })
-          setTrailMetadata((prev) => {
-            if (prev.length > 0) {
-              const lastTs = prev[prev.length - 1]?.timestamp
-              if (lastTs && payload.timestamp) {
-                const diffMin = Math.abs(new Date(payload.timestamp) - new Date(lastTs)) / 60000
-                if (diffMin > 30) {
-                  return [{
-                    timestamp: payload.timestamp || null,
-                    riskTier: payload.risk_tier || null,
-                    riskScore: payload.risk_score != null ? payload.risk_score : null,
-                    speed: payload.sensor_metrics?.speed_mps != null ? payload.sensor_metrics.speed_mps : null,
-                  }]
+
+          // Update wearable biometrics only if newer or equal to existing wearable reading
+          if (payload.wearable_metrics) {
+            const wMs = payload.wearable_metrics.timestamp ? Date.parse(payload.wearable_metrics.timestamp) : payloadMs
+            const prevW = latestWearableRef.current
+            const prevWMs = prevW?.timestamp ? Date.parse(prevW.timestamp) : null
+            if (prevWMs == null || !Number.isFinite(wMs) || wMs >= prevWMs) {
+              const nextWearable = payload.wearable_metrics
+              latestWearableRef.current = nextWearable
+              setLatestWearable(nextWearable)
+            }
+          }
+
+          // Update spatial tracking state if location is present in RiskScoreOutput
+          if (payload.location && payload.location.lat != null && payload.location.lng != null) {
+            const loc = { lat: payload.location.lat, lng: payload.location.lng }
+            setCurrentLocation(loc)
+            setLocationHistory((prev) => {
+              if (isDupTimestamp && prev.length > 0) {
+                return [...prev.slice(0, -1), [loc.lat, loc.lng]]
+              }
+              if (prev.length > 0) {
+                const last = prev[prev.length - 1]
+                const dLat = Math.abs(last[0] - loc.lat)
+                const dLng = Math.abs(last[1] - loc.lng)
+                if (dLat > 0.45 || dLng > 0.45) {
+                  return [[loc.lat, loc.lng]]
                 }
               }
-            }
-            return [
-              ...prev,
-              {
+              return [...prev, [loc.lat, loc.lng]].slice(-30)
+            })
+            setTrailMetadata((prev) => {
+              const nextMeta = {
                 timestamp: payload.timestamp || null,
                 riskTier: payload.risk_tier || null,
                 riskScore: payload.risk_score != null ? payload.risk_score : null,
                 speed: payload.sensor_metrics?.speed_mps != null ? payload.sensor_metrics.speed_mps : null,
-              },
-            ].slice(-30)
-          })
-        }
-      } catch (err) {
-        console.error('Failed to parse risk websocket message', err)
-      }
-    }
-    riskWs.onerror = () => {
-      setRiskWsStatus('error')
-    }
-    riskWs.onclose = () => {
-      setRiskWsStatus('closed')
-    }
-
-    // 2. Alerts WebSocket
-    const alertWs = new WebSocket(alertsUrl)
-    alertSocketRef.current = alertWs
-
-    alertWs.onopen = () => {
-      setAlertWsStatus('open')
-    }
-    alertWs.onmessage = (event) => {
-      try {
-        const payload = JSON.parse(event.data)
-        setAlertMessages((prev) => {
-          // Check if alert already exists in list (e.g. repeated pending in same cell)
-          const existingIdx = prev.findIndex((a) => a.alert_id === payload.alert_id)
-          if (existingIdx !== -1) {
-            const updated = [...prev]
-            updated[existingIdx] = { ...updated[existingIdx], ...payload }
-            return updated
+                accuracy: payload.sensor_metrics?.horizontal_accuracy_m != null ? payload.sensor_metrics.horizontal_accuracy_m : null,
+                signalState: payload.signal_state || null,
+                pdrTier: payload.pdr_tier || null,
+                geofenceStatus: payload.geofence_status || null,
+              }
+              if (isDupTimestamp && prev.length > 0) {
+                return [...prev.slice(0, -1), nextMeta]
+              }
+              if (prev.length > 0) {
+                const lastTs = prev[prev.length - 1]?.timestamp
+                if (lastTs && payload.timestamp) {
+                  const diffMin = Math.abs(new Date(payload.timestamp) - new Date(lastTs)) / 60000
+                  if (diffMin > 30) {
+                    return [nextMeta]
+                  }
+                }
+              }
+              return [...prev, nextMeta].slice(-30)
+            })
           }
-          return [payload, ...prev].slice(0, 20)
-        })
-      } catch (err) {
-        console.error('Failed to parse alert websocket message', err)
+        } catch (err) {
+          console.error('Failed to parse risk websocket message', err)
+        }
       }
-    }
-    alertWs.onerror = () => {
-      setAlertWsStatus('error')
-    }
-    alertWs.onclose = () => {
-      setAlertWsStatus('closed')
-    }
+      riskWs.onerror = () => {
+        if (getWsController().getState().epoch === sessionEpoch) {
+          setRiskWsStatus('error')
+        }
+      }
+      riskWs.onclose = (closeEv) => {
+        if (riskSocketRef.current === riskWs) {
+          riskSocketRef.current = null
+        }
+        setRiskWsStatus('closed')
+        scheduleTransientReconnect('risk', closeEv)
+      }
+
+      // 2. Alerts WebSocket
+      const alertWs = new WebSocket(finalAlertsUrl)
+      alertSocketRef.current = alertWs
+
+      alertWs.onopen = () => {
+        const keep = getWsController().markOpen(sessionEpoch, 'alerts', {
+          onReconnectOpened: refreshAfterReconnect,
+        })
+        if (!keep) {
+          alertWs.close()
+          return
+        }
+        setAlertWsStatus('open')
+      }
+      alertWs.onmessage = (event) => {
+        try {
+          if (activeUserRef.current !== trimmedUser) return
+          const payload = JSON.parse(event.data)
+          if (payload.user_id && payload.user_id !== trimmedUser) return
+          setAlertMessages((prev) => {
+            // Check if alert already exists in list (e.g. repeated pending in same cell)
+            const existingIdx = prev.findIndex((a) => a.alert_id === payload.alert_id)
+            if (existingIdx !== -1) {
+              const updated = [...prev]
+              updated[existingIdx] = { ...updated[existingIdx], ...payload }
+              return updated
+            }
+            return [payload, ...prev].slice(0, 20)
+          })
+          if (payload.zone_id && typeof payload.zone_id === 'string' && payload.zone_id.startsWith('zone_')) {
+            refreshSafeZones(trimmedUser)
+          }
+        } catch (err) {
+          console.error('Failed to parse alert websocket message', err)
+        }
+      }
+      alertWs.onerror = () => {
+        if (getWsController().getState().epoch === sessionEpoch) {
+          setAlertWsStatus('error')
+        }
+      }
+      alertWs.onclose = (closeEv) => {
+        if (alertSocketRef.current === alertWs) {
+          alertSocketRef.current = null
+        }
+        setAlertWsStatus('closed')
+        scheduleTransientReconnect('alerts', closeEv)
+      }
+    })()
+  }
+
+  const connectSockets = (targetUserId) => {
+    if (!targetUserId || !targetUserId.trim()) return
+
+    const trimmedUser = targetUserId.trim()
+    setRiskMessages([])
+    openStreamSession(trimmedUser, { isReconnect: false })
 
     // 3. Fetch recent history via REST (through Vite proxy /api)
     fetchHistory(trimmedUser)
@@ -211,15 +516,32 @@ export default function App() {
 
   // Synchronize persisted location history whenever selected userId changes
   useEffect(() => {
-    if (!userId || !userId.trim()) {
+    const trimmed = (userId || '').trim()
+    activeUserRef.current = trimmed
+    if (getWsController().getState().activePatientId && getWsController().getState().activePatientId !== trimmed) {
+      disconnectSockets()
+    }
+    if (!trimmed) {
+      loadedUserRef.current = ''
+      latestRiskTsRef.current = null
+      latestWearableRef.current = null
       setCurrentLocation(null)
       setLocationHistory([])
       setTrailMetadata([])
       setHistoryEntries([])
+      setHistoryError(null)
+      setRiskMessages([])
+      setAlertMessages([])
+      setAlertsError(null)
       setPatientStatus(null)
       setLatestWearable(null)
       setSafeZones([])
       return
+    }
+    if (loadedUserRef.current !== trimmed) {
+      setAlertMessages([])
+      setAlertsError(null)
+      setHistoryError(null)
     }
     fetchHistory(userId.trim())
   }, [userId])
@@ -237,19 +559,30 @@ export default function App() {
     }
 
     const trimmedId = targetUserId.trim()
+    if (authRequiredRef.current && (!getAccessToken() || currentUser?.role === 'technical')) {
+      return
+    }
+    const isSameUserRefresh = loadedUserRef.current === trimmedId
+    loadedUserRef.current = trimmedId
     activeUserRef.current = trimmedId
     const fetchId = ++activeFetchIdRef.current
 
     // On patient change, immediately clear previous patient's displayed location points,
-    // markers, waypoints, and risk history before showing the new patient's results
-    setCurrentLocation(null)
-    setLocationHistory([])
-    setTrailMetadata([])
-    setHistoryEntries([])
-    setRiskMessages([])
-    setPatientStatus(null)
-    setLatestWearable(null)
-    setSafeZones([])
+    // markers, waypoints, risk history, wearable, and alerts before loading the new patient
+    if (!isSameUserRefresh) {
+      latestRiskTsRef.current = null
+      latestWearableRef.current = null
+      setCurrentLocation(null)
+      setLocationHistory([])
+      setTrailMetadata([])
+      setHistoryEntries([])
+      setRiskMessages([])
+      setAlertMessages([])
+      setAlertsError(null)
+      setPatientStatus(null)
+      setLatestWearable(null)
+      setSafeZones([])
+    }
 
     setHistoryLoading(true)
     setHistoryError(null)
@@ -272,7 +605,11 @@ export default function App() {
           const consentData = await consentRes.json()
           if (consentData.status !== 'not_found') {
             exists = true
-            isConsented = Boolean(consentData.guardian_consent?.granted)
+            isConsented = Boolean(consentData.guardian_consent?.granted) && (
+              consentData.end_user_consent_applicable
+                ? Boolean(consentData.end_user_consent?.granted)
+                : true
+            )
           }
         }
       } catch (err) {
@@ -301,6 +638,10 @@ export default function App() {
             riskTier: entry.risk_tier || null,
             riskScore: entry.risk_score != null ? entry.risk_score : null,
             speed: entry.sensor_metrics?.speed_mps != null ? entry.sensor_metrics.speed_mps : null,
+            accuracy: entry.sensor_metrics?.horizontal_accuracy_m != null ? entry.sensor_metrics.horizontal_accuracy_m : null,
+            signalState: entry.signal_state || null,
+            pdrTier: entry.pdr_tier || null,
+            geofenceStatus: entry.geofence_status || null,
           })
         }
       }
@@ -332,10 +673,16 @@ export default function App() {
       }
       if (seededCoords.length > 0) {
         const last = seededCoords[seededCoords.length - 1]
-        setCurrentLocation({ lat: last[0], lng: last[1] })
-        setLocationHistory(seededCoords.slice(-30))
-        setTrailMetadata(seededMeta.slice(-30))
-      } else {
+        const latestHistMeta = seededMeta[seededMeta.length - 1]
+        const histMs = latestHistMeta?.timestamp ? Date.parse(latestHistMeta.timestamp) : NaN
+        const liveWsMs = latestRiskTsRef.current
+        // Do not let an older REST snapshot overwrite a newer live WS location/trail
+        if (liveWsMs == null || (Number.isFinite(histMs) && histMs >= liveWsMs)) {
+          setCurrentLocation({ lat: last[0], lng: last[1] })
+          setLocationHistory(seededCoords.slice(-30))
+          setTrailMetadata(seededMeta.slice(-30))
+        }
+      } else if (latestRiskTsRef.current == null) {
         setCurrentLocation(null)
         setLocationHistory([])
         setTrailMetadata([])
@@ -343,18 +690,26 @@ export default function App() {
 
       // Query latest wearable biometrics for patient
       try {
-        const wearRes = await fetch(`/api/wearable/${trimmedId}/latest`)
+        const wearRes = await fetch(`/api/wearable/${encodeURIComponent(trimmedId)}/latest`)
         if (wearRes.ok) {
           const wearData = await wearRes.json()
           if (fetchId === activeFetchIdRef.current) {
             if (wearData.status === 'SUCCESS' && wearData.reading) {
-              setLatestWearable({
+              const restWearable = {
                 ...wearData.reading,
                 evidence: wearData.evidence,
                 age_seconds: wearData.age_seconds,
                 is_stale: wearData.is_stale,
-              })
-            } else {
+                freshness_timeout_sec: wearData.freshness_timeout_sec,
+              }
+              const restWMs = restWearable.timestamp ? Date.parse(restWearable.timestamp) : NaN
+              const curW = latestWearableRef.current
+              const curWMs = curW?.timestamp ? Date.parse(curW.timestamp) : null
+              if (curWMs == null || !Number.isFinite(restWMs) || restWMs >= curWMs) {
+                latestWearableRef.current = restWearable
+                setLatestWearable(restWearable)
+              }
+            } else if (latestWearableRef.current == null) {
               setLatestWearable(null)
             }
           }
@@ -383,18 +738,8 @@ export default function App() {
         }
       }
 
-      // Query recent alerts for patient from database
-      try {
-        const alRes = await fetch(`/api/alerts/user/${encodeURIComponent(trimmedId)}?limit=20`)
-        if (alRes.ok) {
-          const alData = await alRes.json()
-          if (fetchId === activeFetchIdRef.current && Array.isArray(alData)) {
-            setAlertMessages(alData)
-          }
-        }
-      } catch (alErr) {
-        console.warn('Alerts fetch non-blocking warning:', alErr)
-      }
+      // Synchronize alerts via merged AbortController-guarded fetchAlerts without racing/clobbering WS
+      fetchAlerts(trimmedId)
     } catch (err) {
       if (fetchId !== activeFetchIdRef.current) return
       console.error('Error fetching risk history:', err)
@@ -417,6 +762,9 @@ export default function App() {
   const fetchAlerts = async (targetId) => {
     const id = (targetId || userId || '').trim()
     if (!id) return
+    if (authRequiredRef.current && (!getAccessToken() || currentUser?.role === 'technical')) {
+      return
+    }
 
     // Abort previous in-flight alert fetch
     if (alertFetchAbortControllerRef.current) {
@@ -433,6 +781,11 @@ export default function App() {
         signal: abortController.signal,
       })
       if (!res.ok) {
+        if (res.status === 403 && activeUserRef.current === id) {
+          setAlertMessages([])
+          setSafeZones([])
+          setPatientStatus((prev) => (prev ? { ...prev, isConsented: false } : { exists: true, isConsented: false }))
+        }
         throw new Error(`HTTP ${res.status}: ${res.statusText}`)
       }
       const data = await res.json()
@@ -450,10 +803,26 @@ export default function App() {
           for (const alert of data) {
             alertMap.set(alert.alert_id, alert)
           }
-          // 2. Overlay any real-time WebSocket alerts already captured in state
+          // 2. Overlay any newer live/optimistic WebSocket alerts already captured in state
+          //    for this exact user without letting stale PENDING or prior-user entries leak through
           for (const existing of prev) {
-            if (alertMap.has(existing.alert_id)) {
-              alertMap.set(existing.alert_id, { ...alertMap.get(existing.alert_id), ...existing })
+            if (existing.user_id && existing.user_id !== id) {
+              continue
+            }
+            const persisted = alertMap.get(existing.alert_id)
+            if (persisted) {
+              const existingMs = existing.timestamp ? new Date(existing.timestamp).getTime() : 0
+              const persistedMs = persisted.timestamp ? new Date(persisted.timestamp).getTime() : 0
+              const existingNewer = Number.isFinite(existingMs) && Number.isFinite(persistedMs) && existingMs > persistedMs
+              if (existing.isOptimistic || (existingNewer && persisted.status === 'PENDING')) {
+                alertMap.set(existing.alert_id, { ...persisted, ...existing })
+              } else {
+                alertMap.set(existing.alert_id, {
+                  ...(existing.sensitivity_multiplier != null ? { sensitivity_multiplier: existing.sensitivity_multiplier } : {}),
+                  ...(existing.dismissal_count != null ? { dismissal_count: existing.dismissal_count } : {}),
+                  ...persisted,
+                })
+              }
             } else {
               alertMap.set(existing.alert_id, existing)
             }
@@ -479,24 +848,35 @@ export default function App() {
     }
   }
 
-  // Periodic polling for active alerts and companion state
+  // Periodic polling for active alerts, safe zones, and companion state
   useEffect(() => {
     if (!userId || !userId.trim()) return
+    if (authRequired && !currentUser) return
+    if (authRequired && currentUser?.role === 'technical') return
     fetchAlerts(userId)
     const interval = setInterval(() => {
       fetchAlerts(userId)
+      refreshSafeZones(userId)
     }, 2500)
     return () => clearInterval(interval)
-  }, [userId])
+  }, [userId, authRequired, currentUser])
 
   const refreshSafeZones = async (targetId) => {
-    const id = targetId || userId
-    if (!id || !id.trim()) return
+    const id = (targetId || userId || '').trim()
+    if (!id) return
+    if (authRequiredRef.current && (!getAccessToken() || currentUser?.role === 'technical')) {
+      return
+    }
     try {
-      const res = await fetch(`/api/safe-zones/${encodeURIComponent(id.trim())}`)
+      const res = await fetch(`/api/safe-zones/${encodeURIComponent(id)}`)
+      if (activeUserRef.current !== id) return
       if (res.ok) {
         const data = await res.json()
-        setSafeZones(Array.isArray(data) ? data : [])
+        if (activeUserRef.current === id) {
+          setSafeZones(Array.isArray(data) ? data : [])
+        }
+      } else if (res.status === 403 || res.status === 404) {
+        setSafeZones([])
       }
     } catch (err) {
       console.warn('Refresh safe zones warning:', err)
@@ -560,7 +940,17 @@ export default function App() {
 
   const latestRisk = riskMessages.length > 0 ? riskMessages[0] : null
   const latestHistory = historyEntries.length > 0 ? historyEntries[historyEntries.length - 1] : null
-  const activeRisk = latestRisk || latestHistory
+  const activeRisk = (() => {
+    if (latestRisk && latestHistory) {
+      const wsMs = latestRisk.timestamp ? Date.parse(latestRisk.timestamp) : NaN
+      const histMs = latestHistory.timestamp ? Date.parse(latestHistory.timestamp) : NaN
+      if (Number.isFinite(histMs) && Number.isFinite(wsMs) && histMs > wsMs) {
+        return latestHistory
+      }
+      return latestRisk
+    }
+    return latestRisk || latestHistory
+  })()
 
   // Synchronize document.body theme class with active view (Serene Hearth vs Technical)
   useEffect(() => {
@@ -603,8 +993,47 @@ export default function App() {
     return () => window.removeEventListener('__testInjectState', handler)
   }, [])
 
+  const serverRole = authRequired ? currentUser?.role : null
+  const caregiverAccessLevel =
+    serverRole === 'caregiver'
+      ? currentUser?.assigned_patients?.find((p) => p.patient_id === (userId || '').trim())?.access_level || 'secondary_caregiver'
+      : 'primary_guardian'
+  const canShowCaregiver = !authRequired || serverRole === 'caregiver' || serverRole === 'patient'
+  const canShowTechnical = !authRequired || serverRole === 'technical'
+  const canShowComparison = !authRequired || serverRole === 'technical' || serverRole === 'caregiver'
+
+  if (!companionInviteToken && authRequired && !authChecked) {
+    return (
+      <div className="container" style={{ padding: '48px', textAlign: 'center', color: '#475569' }}>
+        Verifying session...
+      </div>
+    )
+  }
+
+  if (!companionInviteToken && authRequired && !currentUser) {
+    return (
+      <div className="container">
+        <LoginView
+          onAuthenticated={handleAuthSuccess}
+          publicRegistrationEnabled={publicRegistrationEnabled}
+        />
+      </div>
+    )
+  }
+
+  const effectiveView =
+    activeView === 'comparison' && canShowComparison
+      ? 'comparison'
+      : activeView === 'technical' && canShowTechnical
+      ? 'technical'
+      : canShowCaregiver
+      ? 'caregiver'
+      : canShowTechnical
+      ? 'technical'
+      : 'comparison'
+
   return (
-    <div className={`container ${activeView === 'caregiver' ? 'caregiver-mode-active' : 'technical-mode-active'}`}>
+    <div className={`container ${effectiveView === 'caregiver' ? 'caregiver-mode-active' : 'technical-mode-active'}`}>
       {/* Companion Invitation Portal (Active when invite token is in URL) */}
       {companionInviteToken && (
         <CompanionInvitePortal
@@ -618,37 +1047,57 @@ export default function App() {
         />
       )}
 
-      {/* Top View Mode Switcher */}
-      <div className="view-mode-bar">
+      {/* Top View Mode Switcher & Authenticated Session Strip */}
+      <div className="view-mode-bar" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '10px' }}>
         <div className="view-mode-toggle">
-          <button
-            type="button"
-            className={`view-toggle-btn ${activeView === 'caregiver' ? 'active' : ''}`}
-            onClick={() => setActiveView('caregiver')}
-          >
-            🛡️ Caregiver View
-          </button>
-          <button
-            type="button"
-            className={`view-toggle-btn ${activeView === 'technical' ? 'active' : ''}`}
-            onClick={() => setActiveView('technical')}
-          >
-            🛠️ Technical Inspector
-          </button>
-          <button
-            type="button"
-            className={`view-toggle-btn ${activeView === 'comparison' ? 'active' : ''}`}
-            onClick={() => setActiveView('comparison')}
-          >
-            📊 Model Comparison
-          </button>
+          {canShowCaregiver && (
+            <button
+              type="button"
+              className={`view-toggle-btn ${effectiveView === 'caregiver' ? 'active' : ''}`}
+              onClick={() => setActiveView('caregiver')}
+            >
+              🛡️ {serverRole === 'patient' ? 'My Safety View' : 'Caregiver View'}
+            </button>
+          )}
+          {canShowTechnical && (
+            <button
+              type="button"
+              className={`view-toggle-btn ${effectiveView === 'technical' ? 'active' : ''}`}
+              onClick={() => setActiveView('technical')}
+            >
+              🛠️ Technical Inspector
+            </button>
+          )}
+          {canShowComparison && (
+            <button
+              type="button"
+              className={`view-toggle-btn ${effectiveView === 'comparison' ? 'active' : ''}`}
+              onClick={() => setActiveView('comparison')}
+            >
+              📊 Model Comparison
+            </button>
+          )}
         </div>
+        {currentUser && (
+          <div style={{ display: 'flex', alignItems: 'center', gap: '10px', fontSize: '12px', color: '#475569' }}>
+            <span>
+              Signed in: <strong>{currentUser.email}</strong> ({currentUser.role})
+            </span>
+            <button
+              type="button"
+              onClick={handleLogout}
+              style={{ padding: '4px 10px', borderRadius: '6px', border: '1px solid #cbd5e1', background: '#fff', cursor: 'pointer', fontSize: '12px' }}
+            >
+              Sign Out
+            </button>
+          </div>
+        )}
       </div>
 
-      {/* Render active interface: pure React render branch without reconnecting */}
-      {activeView === 'comparison' ? (
+      {/* Render active interface: authorized by server role */}
+      {effectiveView === 'comparison' ? (
         <ModelComparisonDashboard />
-      ) : activeView === 'caregiver' ? (
+      ) : effectiveView === 'caregiver' ? (
         <CaregiverDashboard
           userId={userId}
           setUserId={setUserId}
@@ -676,7 +1125,11 @@ export default function App() {
           alertsLoading={alertsLoading}
           alertsError={alertsError}
           fetchAlerts={fetchAlerts}
-          onSwitchToTechnical={() => setActiveView('technical')}
+          devSimulationEnabled={devSimulationEnabled}
+          caregiverAccessLevel={caregiverAccessLevel}
+          assignedPatients={currentUser?.assigned_patients || []}
+          userRole={serverRole || 'caregiver'}
+          onSwitchToTechnical={canShowTechnical ? () => setActiveView('technical') : null}
         />
       ) : (
         <TechnicalDashboard
@@ -706,6 +1159,9 @@ export default function App() {
           alertsLoading={alertsLoading}
           alertsError={alertsError}
           fetchAlerts={fetchAlerts}
+          devSimulationEnabled={devSimulationEnabled}
+          authRequired={authRequired}
+          currentUser={currentUser}
         />
       )}
     </div>

@@ -71,7 +71,7 @@ export default function CompanionInvitePortal({ inviteToken, onClose }) {
 
       setGpsAccuracy(acc)
       try {
-        const res = await fetch(`/api/companion/sessions/${sessionId}/location`, {
+        const res = await fetch(`/api/companion/sessions/${encodeURIComponent(sessionId)}/location`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -154,7 +154,7 @@ export default function CompanionInvitePortal({ inviteToken, onClose }) {
       }
 
       await fetch(
-        `/api/companion/sessions/${inviteData.session_id}/stop-sharing?companion_token=${encodeURIComponent(inviteToken)}`,
+        `/api/companion/sessions/${encodeURIComponent(inviteData.session_id)}/stop-sharing?companion_token=${encodeURIComponent(inviteToken)}`,
         { method: 'POST' }
       )
       setSessionStatus('ENDED')
@@ -172,7 +172,7 @@ export default function CompanionInvitePortal({ inviteToken, onClose }) {
       // Default coordinate in neighborhood (San Francisco reference)
       const lat = 37.7749 + (Math.random() - 0.5) * 0.0004
       const lng = -122.4194 + (Math.random() - 0.5) * 0.0004
-      await fetch(`/api/companion/sessions/${inviteData.session_id}/location`, {
+      await fetch(`/api/companion/sessions/${encodeURIComponent(inviteData.session_id)}/location`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

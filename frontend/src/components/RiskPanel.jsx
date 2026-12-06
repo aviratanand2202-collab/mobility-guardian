@@ -1,5 +1,6 @@
 import React from 'react'
 import RiskInterpretationPanel from './technical/RiskInterpretationPanel'
+import { resolveMlEvaluationState, WEARABLE_FRESHNESS_TIMEOUT_SEC } from './mlEvaluationStatus'
 
 export default function RiskPanel({
   currentRisk,
@@ -38,7 +39,17 @@ export default function RiskPanel({
       : null
   const wearState = activeWearable?.wear_state || 'UNKNOWN'
   const hrEvidence = activeWearable?.evidence || effectiveRisk?.ml_evaluation?.heart_rate_evidence || null
-  const isHrStale = Boolean(activeWearable?.is_stale)
+  const wearableTsMs = activeWearable?.timestamp ? Date.parse(activeWearable.timestamp) : NaN
+  const wearableAgeSec = Number.isFinite(wearableTsMs)
+    ? Math.max(0, Math.floor((Date.now() - wearableTsMs) / 1000))
+    : (activeWearable?.age_seconds != null ? Number(activeWearable.age_seconds) : null)
+  const freshnessTimeoutSec =
+    Number(activeWearable?.freshness_timeout_sec) > 0
+      ? Number(activeWearable.freshness_timeout_sec)
+      : WEARABLE_FRESHNESS_TIMEOUT_SEC
+  const isHrStale =
+    Boolean(activeWearable?.is_stale) ||
+    (wearableAgeSec != null && wearableAgeSec > freshnessTimeoutSec)
   const sensorStatus = activeWearable?.sensor_status || 'UNKNOWN'
   const isSimulated =
     sensorStatus === 'SIMULATED_TEST_STREAM' ||
@@ -76,10 +87,18 @@ export default function RiskPanel({
   const mlEvaluation = currentRisk ? currentRisk.ml_evaluation : latestHistory?.ml_evaluation
 
   // Prepare trend data: take the most recent 15 points (oldest first -> newest last),
-  // plus include currentRisk if newer / not already represented
+  // plus include currentRisk only when strictly newer (never duplicating or regressing timestamps)
   const points = [...safeHistory].slice(-15)
-  if (currentRisk && (points.length === 0 || points[points.length - 1].timestamp !== currentRisk.timestamp)) {
-    if (isLiveScoreValid) {
+  if (currentRisk && isLiveScoreValid) {
+    const lastHistTs = points.length > 0 && points[points.length - 1].timestamp
+      ? Date.parse(points[points.length - 1].timestamp)
+      : NaN
+    const liveTs = currentRisk.timestamp ? Date.parse(currentRisk.timestamp) : NaN
+    const isNewerThanLast =
+      points.length === 0 ||
+      !Number.isFinite(lastHistTs) ||
+      (Number.isFinite(liveTs) && liveTs > lastHistTs)
+    if (isNewerThanLast) {
       points.push({
         timestamp: currentRisk.timestamp,
         risk_score: Number(currentRisk.risk_score),
@@ -272,66 +291,49 @@ export default function RiskPanel({
       </div>
 
       {/* Observational Shadow ML Evaluation Display (rendered only when ml_evaluation is present) */}
-      {mlEvaluation != null && (
+      {mlEvaluation != null && (() => {
+        const mlState = resolveMlEvaluationState(mlEvaluation, { hasLiveConnection: Boolean(currentRisk) })
+        return (
         <div className="ml-evaluation-card" data-testid="ml-evaluation-card">
           <div className="ml-eval-header">
             <span className="ml-eval-title">
               <span aria-hidden="true">🔬</span> Observational ML Evaluation (Shadow Mode)
             </span>
             <span
-              className={`ml-eval-pill ml-eval-pill-${
-                currentRisk && mlEvaluation.evidence_status === 'WINDOW_EVALUATED' && mlEvaluation.engine_status === 'ACTIVE'
-                  ? 'evaluated'
-                  : mlEvaluation.evidence_status === 'INSUFFICIENT_EVIDENCE' || !currentRisk
-                  ? 'collecting'
-                  : 'unavailable'
-              }`}
+              className={`ml-eval-pill ml-eval-pill-${mlState.pillClass}`}
               data-testid="ml-eval-status-pill"
             >
-              {currentRisk && mlEvaluation.evidence_status === 'WINDOW_EVALUATED' && mlEvaluation.engine_status === 'ACTIVE'
-                ? 'Window Evaluated'
-                : mlEvaluation.evidence_status === 'INSUFFICIENT_EVIDENCE' || !currentRisk
-                ? 'Collecting Telemetry'
-                : 'Unavailable'}
+              {mlState.pillText}
             </span>
           </div>
 
           <div className="ml-eval-body">
-            {currentRisk &&
-            mlEvaluation.evidence_status === 'WINDOW_EVALUATED' &&
-            mlEvaluation.engine_status === 'ACTIVE' &&
-            mlEvaluation.calibrated_probability != null ? (
+            {mlState.hasScore ? (
               <div className="ml-eval-metric">
                 <div className="ml-eval-metric-val" data-testid="ml-eval-probability">
                   {(mlEvaluation.calibrated_probability * 100).toFixed(1)}%
                 </div>
                 <div className="ml-eval-metric-label">
-                  Kinematic Outlier Probability (120s Window)
-                </div>
-              </div>
-            ) : mlEvaluation.evidence_status === 'INSUFFICIENT_EVIDENCE' || !currentRisk ? (
-              <div className="ml-eval-status-block">
-                <div className="ml-eval-status-msg" data-testid="ml-eval-insufficient-msg">
-                  Collecting telemetry
-                </div>
-                <div className="ml-eval-status-desc">
-                  {!currentRisk
-                    ? 'Awaiting live telemetry for current connection. Safety cannot be verified from incomplete evidence.'
-                    : 'Accumulating 120s window. Safety cannot be verified from incomplete evidence.'}
+                  {mlState.isCarriedForward
+                    ? `Prior Window Prediction${mlState.evalTimeFormatted ? ` (${mlState.evalTimeFormatted})` : ''} — Accumulating Next`
+                    : 'Kinematic Outlier Probability (120s Window)'}
                 </div>
               </div>
             ) : (
               <div className="ml-eval-status-block">
-                <div className="ml-eval-status-msg" data-testid="ml-eval-unavailable-msg">
-                  ML Evaluation Unavailable
+                <div
+                  className="ml-eval-status-msg"
+                  data-testid={mlState.status === 'ERROR' || mlState.status === 'UNAVAILABLE' ? 'ml-eval-unavailable-msg' : 'ml-eval-insufficient-msg'}
+                >
+                  {mlState.title}
                 </div>
                 <div className="ml-eval-status-desc">
-                  Observational signal temporarily offline. Operational risk monitoring remains active.
+                  {mlState.description}
                 </div>
               </div>
             )}
 
-            {currentRisk && mlEvaluation.evidence_status === 'WINDOW_EVALUATED' && mlEvaluation.engine_status === 'ACTIVE' && (
+            {mlState.hasScore && (
               <div className="ml-eval-meta-block">
                 {mlEvaluation.decision_state && (
                   <div className="detail-item">
@@ -345,6 +347,12 @@ export default function RiskPanel({
                     <span className="detail-val mono">{(mlEvaluation.raw_probability * 100).toFixed(1)}%</span>
                   </div>
                 )}
+                {mlState.isCarriedForward && mlState.sourceWindowId && (
+                  <div className="detail-item">
+                    <span className="detail-label">Source Window:</span>
+                    <span className="detail-val mono">{mlState.sourceWindowId}</span>
+                  </div>
+                )}
               </div>
             )}
           </div>
@@ -353,7 +361,8 @@ export default function RiskPanel({
             Observational ML evaluation only — not a clinical prediction, diagnosis, or operational safety decision.
           </div>
         </div>
-      )}
+        )
+      })()}
 
       {/* Patient Heartbeat & Wearable Biometrics */}
       <div className="biometrics-card" data-testid="biometrics-card">

@@ -27,6 +27,9 @@ from app.db import (
     CellDismissalStateRow,
     PDRStateRow,
     AlertRecordRow,
+    SafeZoneRow,
+    GeofenceStateRow,
+    RiskScoreHistoryRow,
 )
 from app.services.geospatial import location_to_h3_cell
 
@@ -48,6 +51,9 @@ def _clean_tables():
             await session.execute(delete(CellDismissalStateRow))
             await session.execute(delete(PDRStateRow))
             await session.execute(delete(AlertRecordRow))
+            await session.execute(delete(GeofenceStateRow))
+            await session.execute(delete(SafeZoneRow))
+            await session.execute(delete(RiskScoreHistoryRow))
             await session.commit()
     asyncio.run(_clean())
     yield
@@ -371,3 +377,192 @@ def test_websocket_receives_alert_record(client: TestClient):
         assert ws_alert["status"] == "PENDING"
         assert ws_alert["alert_tier"] == expected_tier
         assert ws_alert["grid_cell_id"] == expected_cell
+
+
+# ---------------------------------------------------------------
+# Batch 4D: Cross-subsystem alert scoping & monotonic PENDING tier preservation
+# ---------------------------------------------------------------
+
+def test_geofence_tier3_alert_not_downgraded_and_reentry_resolves(client: TestClient):
+    """SUSPICIOUS operational telemetry in the same H3 cell must NOT downgrade an active Tier 3
+    geofence breach alert to Tier 2, and re-entering the safe zone still auto-resolves the breach."""
+    user_id = "patient_stage4_geo_preserve"
+    _grant_consent(client, user_id)
+
+    zone_resp = client.post(
+        f"/api/safe-zones/{user_id}",
+        json={
+            "name": "Home",
+            "geometry_type": "circle",
+            "center_lat": 39.9800,
+            "center_lng": 116.3100,
+            "radius_m": 50.0,
+            "is_enabled": True,
+        },
+    )
+    assert zone_resp.status_code == 201
+    home_zone_id = zone_resp.json()["zone_id"]
+
+    def _ingest(lat: float, speed_mps: float, ts: str):
+        r = client.post(
+            "/api/telemetry/ingest",
+            json={
+                "user_id": user_id,
+                "timestamp": ts,
+                "location": {"lat": lat, "lng": 116.3100},
+                "sensor_metrics": {
+                    "horizontal_accuracy_m": 4.5,
+                    "speed_mps": speed_mps,
+                    "heading_deg": 0.0,
+                    "battery_pct": 85,
+                },
+                "signal_status": {"state": "VALID"},
+            },
+        )
+        assert r.status_code == 200
+        return r.json()
+
+    # Inside -> exit pending -> confirmed breach (SUSPICIOUS 5.0 m/s in same cell)
+    _ingest(39.9800, 1.0, "2026-10-06T12:00:00Z")
+    _ingest(39.9815, 1.0, "2026-10-06T12:00:15Z")
+    breach_risk = _ingest(39.9815, 5.0, "2026-10-06T12:00:30Z")
+    assert breach_risk["risk_tier"] == "SUSPICIOUS"
+
+    async def _get_alerts():
+        async with async_session() as session:
+            rows = (
+                await session.execute(
+                    select(AlertRecordRow).where(AlertRecordRow.user_id == user_id)
+                )
+            ).scalars().all()
+            return rows
+
+    alerts = asyncio.run(_get_alerts())
+    assert len(alerts) == 1
+    assert alerts[0].zone_id == home_zone_id
+    assert alerts[0].alert_tier == 3  # Must NOT be downgraded to Tier 2
+    assert alerts[0].status == "PENDING"
+
+    # Confirmed re-entry auto-resolves the geofence breach alert cleanly
+    _ingest(39.9800, 1.0, "2026-10-06T12:01:00Z")
+    _ingest(39.9800, 1.0, "2026-10-06T12:01:15Z")
+    alerts_after = asyncio.run(_get_alerts())
+    assert len(alerts_after) == 1
+    assert alerts_after[0].zone_id == home_zone_id
+    assert alerts_after[0].status == "AUTO_RESOLVED"
+    assert alerts_after[0].alert_tier == 3
+
+
+def test_multiple_specialized_alerts_in_cell_do_not_crash_ingest(client: TestClient):
+    """When >= 2 specialized PENDING alerts exist in the same H3 cell, high-risk ingest must not
+    raise MultipleResultsFound (HTTP 500) and must persist risk history cleanly."""
+    user_id = "patient_stage4_multi_cell"
+    _grant_consent(client, user_id)
+
+    lat, lng = 39.9820, 116.3120
+    cell_id = location_to_h3_cell(lat, lng)
+
+    async def _seed_specialized_alerts():
+        now = datetime(2026, 10, 6, 12, 10, 0, tzinfo=timezone.utc)
+        async with async_session() as session:
+            session.add(
+                AlertRecordRow(
+                    alert_id="spec_zone_1",
+                    user_id=user_id,
+                    grid_cell_id=cell_id,
+                    timestamp=now,
+                    alert_tier=3,
+                    status="PENDING",
+                    zone_id="zone_home_seed",
+                )
+            )
+            session.add(
+                AlertRecordRow(
+                    alert_id="spec_loop_1",
+                    user_id=user_id,
+                    grid_cell_id=cell_id,
+                    timestamp=now,
+                    alert_tier=3,
+                    status="PENDING",
+                    zone_id="loop_detection",
+                )
+            )
+            await session.commit()
+
+    asyncio.run(_seed_specialized_alerts())
+
+    for ts, speed in (
+        ("2026-10-06T12:10:15Z", 5.0),  # SUSPICIOUS
+        ("2026-10-06T12:10:30Z", 7.0),  # CRITICAL
+    ):
+        resp = client.post(
+            "/api/telemetry/ingest",
+            json={
+                "user_id": user_id,
+                "timestamp": ts,
+                "location": {"lat": lat, "lng": lng},
+                "sensor_metrics": {
+                    "horizontal_accuracy_m": 4.5,
+                    "speed_mps": speed,
+                    "heading_deg": 0.0,
+                    "battery_pct": 85,
+                },
+                "signal_status": {"state": "VALID"},
+            },
+        )
+        assert resp.status_code == 200
+
+    async def _check():
+        async with async_session() as session:
+            alerts = (
+                await session.execute(
+                    select(AlertRecordRow).where(AlertRecordRow.user_id == user_id)
+                )
+            ).scalars().all()
+            hist = (
+                await session.execute(
+                    select(RiskScoreHistoryRow).where(RiskScoreHistoryRow.user_id == user_id)
+                )
+            ).scalars().all()
+            return alerts, hist
+
+    alerts, hist = asyncio.run(_check())
+    assert len(hist) == 2
+    by_id = {a.alert_id: a for a in alerts}
+    assert by_id["spec_zone_1"].alert_tier == 3
+    assert by_id["spec_loop_1"].alert_tier == 3
+    assert len(alerts) == 2
+
+
+def test_pending_operational_alert_does_not_downgrade_tier3_to_tier2(client: TestClient):
+    """A PENDING operational Tier 3 alert in the same cell must retain alert_tier=3 if a
+    subsequent reading in that cell drops to SUSPICIOUS (Tier 2)."""
+    user_id = "patient_stage4_monotonic_tier"
+    _grant_consent(client, user_id)
+
+    lat, lng = 51.5074, -0.1278
+    for ts, speed in (
+        ("2026-10-06T12:20:00Z", 7.0),  # CRITICAL (Tier 3)
+        ("2026-10-06T12:20:20Z", 5.0),  # SUSPICIOUS (Tier 2) in same cell
+    ):
+        resp = client.post(
+            "/api/telemetry/ingest",
+            json={
+                "user_id": user_id,
+                "timestamp": ts,
+                "location": {"lat": lat, "lng": lng},
+                "sensor_metrics": {
+                    "horizontal_accuracy_m": 4.5,
+                    "speed_mps": speed,
+                    "heading_deg": 90.0,
+                    "battery_pct": 85,
+                },
+                "signal_status": {"state": "VALID"},
+            },
+        )
+        assert resp.status_code == 200
+
+    alerts = client.get(f"/api/alerts/user/{user_id}").json()
+    assert len(alerts) == 1
+    assert alerts[0]["status"] == "PENDING"
+    assert alerts[0]["alert_tier"] == 3

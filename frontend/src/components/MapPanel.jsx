@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useRef, useMemo } from 'react'
+import { resolveLocationReliability } from './mlEvaluationStatus'
 import {
   MapContainer,
   TileLayer,
@@ -156,16 +157,28 @@ function createRiskMarkerIcon(riskTier, isCaregiverMode = false) {
   })
 }
 
+function escapeHtml(raw) {
+  return String(raw ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;')
+}
+
 // Custom DivIcon for real Multi-Patient Tracking (clearly tied to real Patient ID)
 function createMultiPatientMarkerIcon(patientId, color, badge, pointCount) {
+  const safePatientId = escapeHtml(patientId)
+  const safeBadge = escapeHtml(badge)
+  const safeColor = escapeHtml(color)
   const html = `
     <div class="custom-live-marker-wrapper multi-patient-marker-wrapper">
-      <div class="custom-live-marker-halo" style="background-color: ${color}; color: ${color};"></div>
-      <div class="custom-live-marker-pin" style="background-color: ${color}; color: #ffffff; font-weight: 800; font-size: 11px;">
-        ${badge}
+      <div class="custom-live-marker-halo" style="background-color: ${safeColor}; color: ${safeColor};"></div>
+      <div class="custom-live-marker-pin" style="background-color: ${safeColor}; color: #ffffff; font-weight: 800; font-size: 11px;">
+        ${safeBadge}
       </div>
-      <div class="custom-live-marker-tip" style="border-top-color: ${color};"></div>
-      <div class="multi-patient-pill-tag" style="background-color: ${color};">${patientId}</div>
+      <div class="custom-live-marker-tip" style="border-top-color: ${safeColor};"></div>
+      <div class="multi-patient-pill-tag" style="background-color: ${safeColor};">${safePatientId}</div>
     </div>
   `
   return L.divIcon({
@@ -262,6 +275,9 @@ export default function MapPanel({
   configuredSafeZone = null,
   patientSafeZones = [],
   patientStatus = null,
+  gpsAccuracy: gpsAccuracyProp = null,
+  isSignalDegraded: isSignalDegradedProp = false,
+  geofenceStatus: geofenceStatusProp = null,
 }) {
   const [selectedPointIndex, setSelectedPointIndex] = useState(null)
   const [viewTarget, setViewTarget] = useState(null)
@@ -592,15 +608,43 @@ export default function MapPanel({
   const markerIcon = createRiskMarkerIcon(riskTier, isCaregiverMode)
   const trailColor = TIER_COLORS[riskTier] || '#2563eb'
 
+  const latestTrailMeta =
+    Array.isArray(trailMetadata) && trailMetadata.length > 0
+      ? trailMetadata[trailMetadata.length - 1]
+      : null
+  const metaReliability = resolveLocationReliability(latestTrailMeta)
+  const effectiveGpsAccuracy = gpsAccuracyProp != null ? gpsAccuracyProp : metaReliability.gpsAccuracy
+  const effectiveSignalDegraded = Boolean(isSignalDegradedProp || metaReliability.isSignalDegraded)
+  const effectiveGeofenceStatus = geofenceStatusProp || metaReliability.geofenceStatus
+  const isAccuracyDegraded = effectiveGpsAccuracy != null && effectiveGpsAccuracy > 25.0
+  const isLocationUnverified = Boolean(
+    effectiveSignalDegraded ||
+      isAccuracyDegraded ||
+      effectiveGeofenceStatus === 'INSUFFICIENT_GPS'
+  )
+
   const personLabel = userId && userId.trim() ? `User (${userId.trim()})` : 'Monitored Person'
-  const caregiverStatusText =
-    riskTier === 'QUIESCENT'
-      ? 'All Looks Well'
-      : riskTier === 'NORMAL_TRANSIT'
-      ? 'Normal Movement'
-      : riskTier === 'SUSPICIOUS'
-      ? 'Unusual Movement Pattern'
-      : 'Attention Recommended'
+  const caregiverStatusText = patientStatus?.isConsented === false
+    ? 'Consent Required · Tracking Paused'
+    : isOffline
+    ? 'Monitoring Disconnected · Last Known'
+    : isLocationUnverified
+    ? effectiveSignalDegraded
+      ? 'GPS Degraded · Location Unverified'
+      : 'Low GPS Accuracy · Location Unverified'
+    : isTelemetryStale
+    ? effectiveGeofenceStatus === 'BREACH_ACTIVE'
+      ? `Safe Zone Departure · Telemetry Stale (${telemetryAge || '>45s'})`
+      : `Telemetry Silent · Location Stale (${telemetryAge || '>45s'})`
+    : effectiveGeofenceStatus === 'BREACH_ACTIVE'
+    ? 'Outside Safe Zone · Attention Recommended'
+    : riskTier === 'QUIESCENT'
+    ? 'All Looks Well'
+    : riskTier === 'NORMAL_TRANSIT'
+    ? 'Normal Movement'
+    : riskTier === 'SUSPICIOUS'
+    ? 'Unusual Movement Pattern'
+    : 'Attention Recommended'
 
   // Recenter handler
   const handleRecenter = () => {
@@ -715,7 +759,9 @@ export default function MapPanel({
             </span>
           ) : isCaregiverMode ? (
             <span className="map-header-sector-badge">
-              {personLabel} · {isSafeZoneOnly
+              {personLabel} · {patientStatus?.isConsented === false
+                ? 'Consent Required · Tracking Paused'
+                : isSafeZoneOnly
                 ? 'Awaiting GPS — safe zones shown; patient location unknown.'
                 : !activePosition
                 ? riskTier === 'CRITICAL'
@@ -727,10 +773,18 @@ export default function MapPanel({
                 : isOffline
                 ? 'Offline State'
                 : 'Awaiting Satellite Fix'
+              : isLocationUnverified
+                ? effectiveSignalDegraded
+                  ? '📡 GPS Degraded (Unverified)'
+                  : '📡 Low GPS Accuracy (Unverified)'
+              : isTelemetryStale
+                ? effectiveGeofenceStatus === 'BREACH_ACTIVE'
+                  ? `🚨 Outside Safe Zone (${telemetryAge || 'Stale'})`
+                  : `Cached Fix (${telemetryAge || 'Stale'})`
               : isLive
-                ? 'Active Live GPS'
-                : isTelemetryStale
-                ? `Cached Fix (${telemetryAge || 'Stale'})`
+                ? effectiveGeofenceStatus === 'BREACH_ACTIVE'
+                  ? '🚨 Outside Safe Zone (Live GPS)'
+                  : 'Active Live GPS'
                 : hasHistoricalOnly
                 ? 'Cached Fix (Historical)'
                 : isConnecting
@@ -1046,7 +1100,7 @@ export default function MapPanel({
                 <span className="empty-tag">Status: <strong>{patientStatus && !patientStatus.exists ? 'Unknown Patient ID (Unregistered)' : 'No recorded location data for this patient'}</strong></span>
                 <span className="empty-tag">Trail: <strong>0 points</strong></span>
                 <span className="empty-tag">
-                  Safe Zone: <strong>{patientSafeZones && patientSafeZones.length > 0 ? `${patientSafeZones[0].name} (${patientSafeZones[0].radius_m ? `${patientSafeZones[0].radius_m}m` : 'Polygon'})` : 'No Safe Zone Configured'}</strong>
+                  Safe Zone: <strong>{validSafeZones.length > 0 ? `${validSafeZones[0].name} (${validSafeZones[0].radius_m ? `${validSafeZones[0].radius_m}m` : 'Polygon'})${validSafeZones.length > 1 ? ` +${validSafeZones.length - 1}` : ''}` : 'No Safe Zone Configured'}</strong>
                 </span>
               </div>
             </div>
@@ -1165,8 +1219,8 @@ export default function MapPanel({
               </>
             ) : (
               <>
-                {/* Configured Patient Safe Zone Boundary (only when configured for this patient) */}
-                {configuredSafeZone && configuredSafeZone.configured && configuredSafeZone.center && (
+                {/* Configured Patient Safe Zone Boundary fallback (only when no DB safe zones are active) */}
+                {validSafeZones.length === 0 && configuredSafeZone && configuredSafeZone.configured && configuredSafeZone.center && (
                   <Circle
                     center={configuredSafeZone.center}
                     radius={configuredSafeZone.radius_m || 200}
@@ -1301,6 +1355,27 @@ export default function MapPanel({
                   )
                 })}
 
+                {/* Active / Last Known Position GPS Uncertainty Halo when GPS is degraded or >25m */}
+                {activePosition && isLocationUnverified && (
+                  <Circle
+                    center={activePosition}
+                    radius={Math.min(Math.max(effectiveGpsAccuracy || 25, 25), 500)}
+                    pathOptions={{
+                      color: '#d97706',
+                      fillColor: '#f59e0b',
+                      fillOpacity: 0.14,
+                      dashArray: '4, 6',
+                      weight: 2,
+                    }}
+                  >
+                    <Tooltip direction="top" opacity={0.95}>
+                      <div style={{ fontSize: '11px', fontWeight: 600 }}>
+                        ⚠️ Location Unverified (±{effectiveGpsAccuracy != null ? effectiveGpsAccuracy.toFixed(1) : '>25'}m)
+                      </div>
+                    </Tooltip>
+                  </Circle>
+                )}
+
                 {/* Active / Last Known Position Prominent Marker */}
                 {activePosition && (
                   <Marker position={activePosition} icon={markerIcon}>
@@ -1309,11 +1384,28 @@ export default function MapPanel({
                         <div style={{ fontSize: '13px', lineHeight: 1.5 }}>
                           <strong>{personLabel}</strong>
                           <br />
-                          <span>{isLive ? 'Active Live Position' : 'Last Known Position'}</span>
+                          <span>
+                            {isLocationUnverified
+                              ? 'Unverified GPS Fix'
+                              : isLive
+                              ? 'Active Live Position'
+                              : 'Last Known Position'}
+                          </span>
                           <br />
                           <span>
-                            Status: {isLive ? caregiverStatusText : 'Monitoring Interrupted (Offline)'}
+                            Status:{' '}
+                            {isTelemetryStale
+                              ? `Telemetry Delayed (${telemetryAge || 'stale'})`
+                              : isLive || isLocationUnverified
+                              ? caregiverStatusText
+                              : 'Monitoring Interrupted (Offline)'}
                           </span>
+                          {effectiveGpsAccuracy != null && (
+                            <>
+                              <br />
+                              <span>Accuracy: ±{effectiveGpsAccuracy.toFixed(1)}m</span>
+                            </>
+                          )}
                         </div>
                       ) : (
                         <div style={{ fontSize: '12px', lineHeight: 1.4 }}>
@@ -1442,12 +1534,30 @@ export default function MapPanel({
         ) : isCaregiverMode && activePosition && (
           <div className="map-corner-badge">
             <div className="map-corner-badge-item">
-              <span className={`map-corner-dot ${isLive ? 'dot-live' : isTelemetryStale ? 'dot-stale' : 'dot-offline'}`}></span>
+              <span className={`map-corner-dot ${
+                isLocationUnverified || isTelemetryStale
+                  ? 'dot-stale'
+                  : effectiveGeofenceStatus === 'BREACH_ACTIVE'
+                  ? 'dot-breach'
+                  : isLive
+                  ? 'dot-live'
+                  : 'dot-offline'
+              }`}></span>
               <span className="map-corner-text">
-                {isLive
-                  ? 'Live GPS Stream'
+                {patientStatus?.isConsented === false
+                  ? 'Consent Required · Tracking Paused'
+                  : isLocationUnverified
+                  ? effectiveSignalDegraded
+                    ? 'GPS Degraded · Location Unverified'
+                    : `Low GPS Accuracy (±${effectiveGpsAccuracy != null ? effectiveGpsAccuracy.toFixed(0) : '>25'}m) · Unverified`
                   : isTelemetryStale
-                  ? `Last Known Fix (${telemetryAge || 'Stale'})`
+                  ? effectiveGeofenceStatus === 'BREACH_ACTIVE'
+                    ? `Outside Safe Zone · Stale (${telemetryAge || '>45s'})`
+                    : `Last Known Fix (${telemetryAge || 'Stale'})`
+                  : isLive
+                  ? effectiveGeofenceStatus === 'BREACH_ACTIVE'
+                    ? 'Outside Safe Zone (Live GPS)'
+                    : 'Live GPS Stream'
                   : hasHistoricalOnly
                   ? 'Cached Location'
                   : 'Last Known Fix'}
@@ -1476,7 +1586,9 @@ export default function MapPanel({
           <div className="map-legend-header">Map Legend</div>
           <div className="map-legend-item">
             <span className="legend-symbol">🔴</span>
-            <span className="legend-label">Patient Position ({isLive ? 'Live GPS' : 'Last Known'})</span>
+            <span className="legend-label">
+              Patient Position ({isLocationUnverified ? 'Unverified GPS' : isLive ? 'Live GPS' : isTelemetryStale ? 'Stale Last Known' : 'Last Known'})
+            </span>
           </div>
           <div className="map-legend-item">
             <span className="legend-symbol" style={{ color: '#10b981', fontWeight: 900 }}>━━━</span>
@@ -1485,8 +1597,8 @@ export default function MapPanel({
           <div className="map-legend-item">
             <span className="legend-symbol">🛡️</span>
             <span className="legend-label">
-              {patientSafeZones && patientSafeZones.length > 0
-                ? `Safe Zone: ${patientSafeZones[0].name} (${patientSafeZones[0].radius_m ? `${patientSafeZones[0].radius_m}m` : 'Polygon'})`
+              {validSafeZones.length > 0
+                ? `Safe Zone: ${validSafeZones[0].name} (${validSafeZones[0].radius_m ? `${validSafeZones[0].radius_m}m` : 'Polygon'})${validSafeZones.length > 1 ? ` +${validSafeZones.length - 1} more` : ''}`
                 : configuredSafeZone && configuredSafeZone.configured
                 ? `Safe Zone: ${configuredSafeZone.name || 'Active'}`
                 : 'No Safe Zone Configured'}

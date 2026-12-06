@@ -1,7 +1,8 @@
-import React, { useState, useEffect } from 'react'
+import React, { useState, useEffect, useRef } from 'react'
 import MapPanel from '../MapPanel'
 import RiskPanel from '../RiskPanel'
 import AlertPanel from '../AlertPanel'
+import { formatMlEvalTableCell } from '../mlEvaluationStatus'
 
 export default function TechnicalDashboard({
   userId,
@@ -30,6 +31,9 @@ export default function TechnicalDashboard({
   alertsLoading = false,
   alertsError = null,
   fetchAlerts = null,
+  devSimulationEnabled = false,
+  authRequired = false,
+  currentUser = null,
 }) {
   const [inputUserId, setInputUserId] = useState(userId)
   const [activeCompanion, setActiveCompanion] = useState(null)
@@ -44,6 +48,10 @@ export default function TechnicalDashboard({
   const [isSimulating, setIsSimulating] = useState(false)
   const [simFeedback, setSimFeedback] = useState(null)
   const [elevatedHrSim, setElevatedHrSim] = useState(false)
+  const [techSummary, setTechSummary] = useState(null)
+  const activeTechUserRef = useRef((userId || '').trim())
+  const prevTechUserRef = useRef((userId || '').trim())
+  const isRestrictedTechnicalView = Boolean(authRequired && currentUser?.role === 'technical')
 
   const handleSimulateCompanionStep = async (scenario) => {
     if (!userId || !userId.trim()) return
@@ -127,14 +135,17 @@ export default function TechnicalDashboard({
 
   // Check authorized consent status for current patient
   const fetchConsent = async (targetUserId) => {
-    if (!targetUserId || !targetUserId.trim()) {
+    const trimmed = (targetUserId || '').trim()
+    if (!trimmed) {
       setPatientConsent(null)
       return
     }
     try {
-      const res = await fetch(`/api/consent/${encodeURIComponent(targetUserId.trim())}`)
+      const res = await fetch(`/api/consent/${encodeURIComponent(trimmed)}`)
+      if (activeTechUserRef.current !== trimmed) return
       if (res.ok) {
         const data = await res.json()
+        if (activeTechUserRef.current !== trimmed) return
         if (data.status === 'not_found') {
           setPatientConsent({ is_consented: false, record: null })
         } else if (data.guardian_consent?.granted) {
@@ -147,45 +158,74 @@ export default function TechnicalDashboard({
         setPatientConsent({ is_consented: false, reason: 'Consent record missing' })
       }
     } catch (err) {
+      if (activeTechUserRef.current !== trimmed) return
       setPatientConsent({ is_consented: false, reason: 'Error checking consent' })
     }
   }
 
   // Query actual active companion / family association for selected patient
   const fetchActiveCompanion = async (targetUserId) => {
-    if (!targetUserId || !targetUserId.trim()) {
+    const trimmed = (targetUserId || '').trim()
+    if (!trimmed) {
       setActiveCompanion(null)
       return
     }
 
     try {
-      let url = `/api/companion/sessions/active/${encodeURIComponent(targetUserId.trim())}`
-      if (currentLocation?.lat != null && currentLocation?.lng != null) {
-        url += `?patient_lat=${currentLocation.lat}&patient_lng=${currentLocation.lng}`
-      }
+      const url = `/api/companion/sessions/active/${encodeURIComponent(targetUserId.trim())}`
       const res = await fetch(url)
+      if (activeTechUserRef.current !== trimmed) return
       if (res.ok) {
         const data = await res.json()
+        if (activeTechUserRef.current !== trimmed) return
         setActiveCompanion(data.active_session)
       } else {
         setActiveCompanion(null)
       }
     } catch (err) {
+      if (activeTechUserRef.current !== trimmed) return
       console.warn('Failed to fetch active companion for technical inspector:', err)
       setActiveCompanion(null)
     }
   }
 
   // Poll consent and active companion on mount, userId change, and periodically during monitoring
+  // When authenticated as `technical` in protected mode, fetch anonymized system metrics only.
   useEffect(() => {
-    fetchConsent(userId)
-    fetchActiveCompanion(userId)
+    if (isRestrictedTechnicalView) {
+      let active = true
+      const loadSummary = async () => {
+        try {
+          const res = await fetch('/api/models/technical-summary')
+          if (res.ok && active) {
+            setTechSummary(await res.json())
+          }
+        } catch {
+          // Non-fatal in UI
+        }
+      }
+      loadSummary()
+      const t = setInterval(loadSummary, 5000)
+      return () => {
+        active = false
+        clearInterval(t)
+      }
+    }
+    const trimmed = (userId || '').trim()
+    activeTechUserRef.current = trimmed
+    if (prevTechUserRef.current !== trimmed) {
+      prevTechUserRef.current = trimmed
+      setPatientConsent(null)
+      setActiveCompanion(null)
+    }
+    fetchConsent(trimmed)
+    fetchActiveCompanion(trimmed)
     const interval = setInterval(() => {
-      fetchConsent(userId)
-      fetchActiveCompanion(userId)
+      fetchConsent(trimmed)
+      fetchActiveCompanion(trimmed)
     }, 2500)
     return () => clearInterval(interval)
-  }, [userId, currentLocation?.lat, currentLocation?.lng])
+  }, [userId, isRestrictedTechnicalView])
 
   // Helper to determine and display missing prerequisites when accompaniment is unverified
   const getMissingPrerequisite = () => {
@@ -266,6 +306,32 @@ export default function TechnicalDashboard({
     } finally {
       setIsAssociating(false)
     }
+  }
+
+  if (isRestrictedTechnicalView) {
+    return (
+      <div className="technical-dashboard-container">
+        <header className="header">
+          <h1>Anonymized Technical &amp; ML Health Overview</h1>
+          <p>Privacy-Preserving Operator Diagnostics (No Patient GPS, Biometrics, or Identifiers)</p>
+        </header>
+        <div className="panel" style={{ padding: '20px' }}>
+          <h2 className="panel-title">System &amp; Inference Readiness</h2>
+          {techSummary ? (
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: '12px', marginTop: '12px' }}>
+              <div><strong>Scope:</strong> {techSummary.privacy_scope}</div>
+              <div><strong>ML Engine Enabled:</strong> {String(techSummary.ml_engine_enabled)}</div>
+              <div><strong>Eval Artifacts Ready:</strong> {String(techSummary.evaluation_artifacts_available)}</div>
+              <div><strong>Consented Patients:</strong> {techSummary.counts?.consented_patients ?? 0}</div>
+              <div><strong>Total Evaluations:</strong> {techSummary.counts?.risk_evaluations_recorded ?? 0}</div>
+              <div><strong>Active Devices:</strong> {techSummary.counts?.active_devices ?? 0}</div>
+            </div>
+          ) : (
+            <p>Loading anonymized telemetry summary...</p>
+          )}
+        </div>
+      </div>
+    )
   }
 
   return (
@@ -456,70 +522,72 @@ export default function TechnicalDashboard({
               </div>
             )}
 
-            <div className="tech-acc-sim-card" style={{ marginTop: '14px', padding: '12px 14px', background: '#f8fafc', border: '1px solid #e2e8f0', borderRadius: '8px' }}>
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px' }}>
-                <span style={{ fontSize: '13px', fontWeight: 600, color: '#1e293b' }}>
-                  🧪 Companion Walking Simulation (Development Test)
-                </span>
-                <span style={{ fontSize: '11px', background: 'rgba(30, 41, 59, 0.08)', padding: '2px 6px', borderRadius: '4px', color: '#475569' }}>
-                  [Simulated Companion Data]
-                </span>
-              </div>
-              <p style={{ fontSize: '12px', color: '#64748b', margin: '0 0 10px 0' }}>
-                Test multi-person companion walking alongside <strong>{userId}</strong> across three distinct test scenarios:
-              </p>
-              <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px', alignItems: 'center' }}>
-                <button
-                  type="button"
-                  className="btn btn-secondary btn-sm"
-                  disabled={isSimulating}
-                  onClick={() => handleSimulateCompanionStep('WALKING_TOGETHER')}
-                  title="Simulate companion walking side-by-side (<10m)"
-                >
-                  🚶‍♂️🚶‍♀️ Walk Together (&lt;10m)
-                </button>
-                <button
-                  type="button"
-                  className="btn btn-secondary btn-sm"
-                  disabled={isSimulating}
-                  onClick={() => handleSimulateCompanionStep('SEPARATING')}
-                  title="Simulate companion separating beyond 50m (step 1 -> Pending, step 2 -> Separated)"
-                >
-                  ↗️ Separate (&gt;50m)
-                </button>
-                <button
-                  type="button"
-                  className="btn btn-secondary btn-sm"
-                  disabled={isSimulating}
-                  onClick={() => handleSimulateCompanionStep('REJOINING')}
-                  title="Simulate companion rejoining patient (<10m auto-resolves alert)"
-                >
-                  🤝 Rejoin (&lt;10m)
-                </button>
-                <label style={{ display: 'inline-flex', alignItems: 'center', gap: '5px', fontSize: '12px', color: '#334155', cursor: 'pointer', marginLeft: '6px' }}>
-                  <input
-                    type="checkbox"
-                    checked={elevatedHrSim}
-                    onChange={(e) => setElevatedHrSim(e.target.checked)}
-                  />
-                  <span>Simulate HR Arousal (105 BPM)</span>
-                </label>
-              </div>
-
-              {simFeedback && (
-                <div style={{ marginTop: '10px', fontSize: '12px', padding: '6px 10px', borderRadius: '6px', background: simFeedback.error ? '#fef2f2' : '#f0fdf4', color: simFeedback.error ? '#dc2626' : '#166534', border: `1px solid ${simFeedback.error ? '#fecaca' : '#bbf7d0'}` }}>
-                  {simFeedback.error ? (
-                    <span>⚠️ {simFeedback.error}</span>
-                  ) : (
-                    <span>
-                      Result: Status <strong>{simFeedback.status}</strong> | Distance: <strong>{simFeedback.distance ? `${Math.round(simFeedback.distance)}m` : '—'}</strong>
-                      {simFeedback.action !== 'NONE' && ` | Action: ${simFeedback.action}`}
-                      {simFeedback.alertId && ` (Alert ID: ${simFeedback.alertId.slice(0, 8)}... Tier ${simFeedback.tier})`}
-                    </span>
-                  )}
+            {devSimulationEnabled && (
+              <div className="tech-acc-sim-card" style={{ marginTop: '14px', padding: '12px 14px', background: '#f8fafc', border: '1px solid #e2e8f0', borderRadius: '8px' }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px' }}>
+                  <span style={{ fontSize: '13px', fontWeight: 600, color: '#1e293b' }}>
+                    🧪 Companion Walking Simulation (Development Test)
+                  </span>
+                  <span style={{ fontSize: '11px', background: 'rgba(30, 41, 59, 0.08)', padding: '2px 6px', borderRadius: '4px', color: '#475569' }}>
+                    [Simulated Companion Data]
+                  </span>
                 </div>
-              )}
-            </div>
+                <p style={{ fontSize: '12px', color: '#64748b', margin: '0 0 10px 0' }}>
+                  Test multi-person companion walking alongside <strong>{userId}</strong> across three distinct test scenarios:
+                </p>
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px', alignItems: 'center' }}>
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    disabled={isSimulating}
+                    onClick={() => handleSimulateCompanionStep('WALKING_TOGETHER')}
+                    title="Simulate companion walking side-by-side (<10m)"
+                  >
+                    🚶‍♂️🚶‍♀️ Walk Together (&lt;10m)
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    disabled={isSimulating}
+                    onClick={() => handleSimulateCompanionStep('SEPARATING')}
+                    title="Simulate companion separating beyond 50m (step 1 -> Pending, step 2 -> Separated)"
+                  >
+                    ↗️ Separate (&gt;50m)
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    disabled={isSimulating}
+                    onClick={() => handleSimulateCompanionStep('REJOINING')}
+                    title="Simulate companion rejoining patient (<10m auto-resolves alert)"
+                  >
+                    🤝 Rejoin (&lt;10m)
+                  </button>
+                  <label style={{ display: 'inline-flex', alignItems: 'center', gap: '5px', fontSize: '12px', color: '#334155', cursor: 'pointer', marginLeft: '6px' }}>
+                    <input
+                      type="checkbox"
+                      checked={elevatedHrSim}
+                      onChange={(e) => setElevatedHrSim(e.target.checked)}
+                    />
+                    <span>Simulate HR Arousal (105 BPM)</span>
+                  </label>
+                </div>
+
+                {simFeedback && (
+                  <div style={{ marginTop: '10px', fontSize: '12px', padding: '6px 10px', borderRadius: '6px', background: simFeedback.error ? '#fef2f2' : '#f0fdf4', color: simFeedback.error ? '#dc2626' : '#166534', border: `1px solid ${simFeedback.error ? '#fecaca' : '#bbf7d0'}` }}>
+                    {simFeedback.error ? (
+                      <span>⚠️ {simFeedback.error}</span>
+                    ) : (
+                      <span>
+                        Result: Status <strong>{simFeedback.status}</strong> | Distance: <strong>{simFeedback.distance ? `${Math.round(simFeedback.distance)}m` : '—'}</strong>
+                        {simFeedback.action !== 'NONE' && ` | Action: ${simFeedback.action}`}
+                        {simFeedback.alertId && ` (Alert ID: ${simFeedback.alertId.slice(0, 8)}... Tier ${simFeedback.tier})`}
+                      </span>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
 
             <div className="tech-acc-actions-row" style={{ marginTop: '12px' }}>
               <button
@@ -724,13 +792,7 @@ export default function TechnicalDashboard({
                       <td className="mono">{entry.grid_cell_id || '-'}</td>
                       {hasAnyMlEval && (
                         <td className="mono">
-                          {entry.ml_evaluation?.calibrated_probability != null
-                            ? `${(entry.ml_evaluation.calibrated_probability * 100).toFixed(1)}%`
-                            : entry.ml_evaluation?.evidence_status === 'INSUFFICIENT_EVIDENCE'
-                            ? 'Collecting'
-                            : entry.ml_evaluation?.evidence_status === 'ERROR'
-                            ? 'Unavailable'
-                            : '-'}
+                          {formatMlEvalTableCell(entry.ml_evaluation)}
                         </td>
                       )}
                     </tr>

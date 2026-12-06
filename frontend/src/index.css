@@ -1342,6 +1342,24 @@ body.caregiver-dark-theme {
   color: var(--sh-on-surface-variant);
 }
 
+.hero-status-description {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1.45;
+  color: var(--sh-on-surface);
+}
+
+.hero-btn-urgent-alerts {
+  background-color: #ba1a1a;
+  color: #ffffff;
+  border: 1px solid #93000a;
+}
+
+.hero-btn-urgent-alerts:hover {
+  background-color: #93000a;
+}
+
 .hero-action-qualitative {
   font-size: 12px;
   font-weight: 700;
@@ -2357,7 +2375,14 @@ body.caregiver-serene-theme .recenter-text-mobile {
     left: 8px;
     padding: 3px 8px;
     gap: 4px;
-    max-width: 140px;
+    max-width: calc(100% - 168px);
+    overflow: hidden;
+  }
+
+  body.caregiver-serene-theme .map-corner-text {
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
 
   body.caregiver-serene-theme .map-corner-trail-info {
@@ -2567,6 +2592,11 @@ body.caregiver-serene-theme .map-empty-telemetry-container.map-empty-suspicious 
 
 .map-corner-dot.dot-stale {
   background-color: #f59e0b;
+}
+
+.map-corner-dot.dot-breach {
+  background-color: #ba1a1a;
+  box-shadow: 0 0 0 2px rgba(186, 26, 26, 0.35);
 }
 
 .inspector-drag-handle {
@@ -3871,6 +3901,21 @@ body.caregiver-serene-theme .caregiver-alert-card.alert-tier-2 {
   box-shadow: 0 2px 10px rgba(217, 119, 6, 0.08);
 }
 
+body.caregiver-serene-theme .caregiver-alert-card.alert-card-resolved {
+  background-color: var(--sh-surface-container-low);
+  border: 1px solid var(--sh-outline-variant);
+  border-left: 4px solid #6b7280;
+  box-shadow: none;
+  opacity: 0.88;
+}
+
+.caregiver-alert-title {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--sh-on-surface);
+}
+
 body.caregiver-serene-theme .alert-severity-badge.severity-critical {
   background-color: #ffdad6;
   color: #93000a;
@@ -4363,6 +4408,10 @@ body.caregiver-serene-theme .alert-confirmed-badge {
   .caregiver-grid {
     grid-template-columns: 1fr;
     gap: 14px;
+  }
+
+  .caregiver-alerts-card {
+    order: -1;
   }
 
   .caregiver-metrics-strip {

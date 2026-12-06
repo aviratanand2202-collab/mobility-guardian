@@ -159,30 +159,115 @@ def compute_baseline_from_feature_lists(
     return baselines
 
 
-def process_trajectory_windows(
+def _parse_utc_timestamp_series(series: pd.Series, col_name: str) -> pd.Series:
+    """Parse timestamp column into UTC-aware pandas Timestamps, rejecting missing or unparseable values."""
+    parsed: List[pd.Timestamp] = []
+    for idx, val in enumerate(series.tolist()):
+        if val is None or isinstance(val, bool) or pd.isna(val):
+            raise ValueError(f"Missing timestamp in column '{col_name}' at row {idx}.")
+        try:
+            ts = pd.Timestamp(val)
+        except Exception as exc:
+            raise ValueError(
+                f"Unparseable timestamp {val!r} in column '{col_name}' at row {idx}."
+            ) from exc
+        if pd.isna(ts):
+            raise ValueError(f"Invalid NaT timestamp in column '{col_name}' at row {idx}.")
+        ts_utc = ts.tz_localize("UTC") if ts.tzinfo is None else ts.tz_convert("UTC")
+        parsed.append(ts_utc)
+    return pd.Series(parsed, index=series.index, dtype="datetime64[ns, UTC]")
+
+
+def _prepare_segment_groups(
     traj_df: pd.DataFrame,
+) -> List[pd.DataFrame]:
+    """Separate a single trajectory DataFrame into chronologically ordered, validated segments."""
+    required_cols = (
+        "window_id",
+        "user_id",
+        "trajectory_id",
+        "segment_id",
+        "window_index",
+        "start_time",
+        "end_time",
+    )
+    missing_cols = [c for c in required_cols if c not in traj_df.columns]
+    if missing_cols:
+        raise ValueError(f"Missing required window columns: {missing_cols}.")
+
+    working = traj_df.copy()
+    if working["segment_id"].isna().any() or (working["segment_id"].astype(str).str.strip() == "").any():
+        raise ValueError("Window rows contain missing or empty 'segment_id'.")
+    if working["window_index"].isna().any():
+        raise ValueError("Window rows contain missing 'window_index'.")
+
+    working["_start_ts_utc"] = _parse_utc_timestamp_series(working["start_time"], "start_time")
+    working["_end_ts_utc"] = _parse_utc_timestamp_series(working["end_time"], "end_time")
+
+    inconsistent = working["_end_ts_utc"] < working["_start_ts_utc"]
+    if bool(inconsistent.any()):
+        raise ValueError("Window rows contain inconsistent timestamps where end_time < start_time.")
+
+    segments: List[Tuple[pd.Timestamp, pd.Timestamp, str, pd.DataFrame]] = []
+    for seg_id_raw, seg_grp in working.groupby("segment_id", sort=False):
+        seg_id = str(seg_id_raw)
+        seg_sorted = seg_grp.sort_values(
+            by=["_start_ts_utc", "_end_ts_utc", "window_index"],
+            kind="mergesort",
+        ).reset_index(drop=True)
+
+        w_indices = seg_sorted["window_index"].to_numpy(dtype=np.int64)
+        if seg_sorted["_start_ts_utc"].duplicated().any():
+            raise ValueError(
+                f"Duplicate start_time within segment '{seg_id}'; cannot establish deterministic order."
+            )
+        if len(w_indices) > 1 and np.any(np.diff(w_indices) <= 0):
+            raise ValueError(
+                f"Inconsistent or duplicate window_index vs. timestamp ordering in segment '{seg_id}'."
+            )
+
+        seg_start = seg_sorted["_start_ts_utc"].iloc[0]
+        seg_end = seg_sorted["_end_ts_utc"].max()
+        segments.append((seg_start, seg_end, seg_id, seg_sorted))
+
+    segments.sort(key=lambda item: (item[0], item[1], item[2]))
+
+    for idx in range(1, len(segments)):
+        prev_start, prev_end, prev_id, _ = segments[idx - 1]
+        curr_start, _, curr_id, _ = segments[idx]
+        if curr_start == prev_start or curr_start < prev_end:
+            raise ValueError(
+                f"Overlapping or duplicate segment timestamps between '{prev_id}' "
+                f"[{prev_start}, {prev_end}] and '{curr_id}' starting at {curr_start}."
+            )
+
+    return [seg[3] for seg in segments]
+
+
+def _process_single_segment_windows(
+    seg_df: pd.DataFrame,
     user_baseline: Dict[str, Dict[str, Any]],
     user_context: Dict[str, Any],
     cfg: RiskConfig,
 ) -> List[Dict[str, Any]]:
-    """Extract prediction features and multi-horizon targets for a single trajectory."""
-    traj_df = traj_df.sort_values("window_index")
-    n_win = len(traj_df)
+    """Extract strictly intra-segment lag features and multi-horizon targets for one ordered segment."""
+    n_win = len(seg_df)
     if n_win == 0:
         return []
 
-    t0_sec = pd.to_datetime(traj_df.iloc[0]["start_time"]).timestamp()
-    w_indices = traj_df["window_index"].values
-    s_secs = t0_sec + w_indices * 120.0
+    w_indices = seg_df["window_index"].to_numpy(dtype=np.int64)
+    first_start_sec = float(seg_df["_start_ts_utc"].iloc[0].timestamp())
+    t0_seg_sec = first_start_sec - float(w_indices[0]) * 120.0
+    s_secs = t0_seg_sec + w_indices * 120.0
     e_secs = s_secs + 120.0
 
     # Pre-evaluate outlier flags per window under the user baseline
-    out_info = [evaluate_window_outlier(r, user_baseline, cfg) for _, r in traj_df.iterrows()]
+    out_info = [evaluate_window_outlier(r, user_baseline, cfg) for _, r in seg_df.iterrows()]
 
     records: List[Dict[str, Any]] = []
     for i in range(n_win):
-        r_curr = traj_df.iloc[i]
-        r_prev = traj_df.iloc[i - 1] if i > 0 else None
+        r_curr = seg_df.iloc[i]
+        r_prev = seg_df.iloc[i - 1] if i > 0 else None
 
         f_dict = extract_prediction_features(
             curr_window=r_curr,
@@ -200,15 +285,14 @@ def process_trajectory_windows(
         f_dict["start_time"] = r_curr["start_time"]
         f_dict["end_time"] = r_curr["end_time"]
 
-        # Evaluate horizons
+        # Evaluate horizons strictly from admissible future windows in the same segment
         t_orig = e_secs[i]
         for h in cfg.horizons_sec:
             t_end = t_orig + h
             adm_intervals = []
             has_outlier = False
 
-            # Check consecutive future windows
-            for j in range(i + 1, min(i + 12, n_win)):
+            for j in range(i + 1, n_win):
                 sj = s_secs[j]
                 ej = e_secs[j]
                 if sj > t_end + 1e-3:
@@ -222,7 +306,7 @@ def process_trajectory_windows(
                 if is_out:
                     has_outlier = True
 
-            ev_dur, cov_rat, gap_valid = compute_evidence_coverage(
+            _, cov_rat, gap_valid = compute_evidence_coverage(
                 admissible_intervals=adm_intervals,
                 t_start=t_orig,
                 horizon_sec=float(h),
@@ -236,6 +320,46 @@ def process_trajectory_windows(
 
         records.append(f_dict)
 
+    return records
+
+
+def process_trajectory_windows(
+    traj_df: pd.DataFrame,
+    user_baseline: Dict[str, Dict[str, Any]],
+    user_context: Dict[str, Any],
+    cfg: RiskConfig,
+) -> List[Dict[str, Any]]:
+    """Extract prediction features and multi-horizon targets with strict trajectory and segment isolation."""
+    if traj_df.empty:
+        return []
+
+    if "trajectory_id" not in traj_df.columns:
+        raise ValueError("Missing required window column: 'trajectory_id'.")
+    if traj_df["trajectory_id"].isna().any() or (traj_df["trajectory_id"].astype(str).str.strip() == "").any():
+        raise ValueError("Window rows contain missing or empty 'trajectory_id'.")
+
+    # Separate trajectories independently and sort them chronologically (deterministic under row shuffling)
+    traj_groups: List[Tuple[pd.Timestamp, pd.Timestamp, str, List[pd.DataFrame]]] = []
+    for tid_raw, t_grp in traj_df.groupby("trajectory_id", sort=False):
+        tid = str(tid_raw)
+        ordered_segments = _prepare_segment_groups(t_grp)
+        traj_start = ordered_segments[0]["_start_ts_utc"].iloc[0]
+        traj_end = max(seg["_end_ts_utc"].max() for seg in ordered_segments)
+        traj_groups.append((traj_start, traj_end, tid, ordered_segments))
+
+    traj_groups.sort(key=lambda item: (item[0], item[1], item[2]))
+
+    records: List[Dict[str, Any]] = []
+    for _, _, _, ordered_segments in traj_groups:
+        for seg_df in ordered_segments:
+            records.extend(
+                _process_single_segment_windows(
+                    seg_df=seg_df,
+                    user_baseline=user_baseline,
+                    user_context=user_context,
+                    cfg=cfg,
+                )
+            )
     return records
 
 

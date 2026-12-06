@@ -127,10 +127,23 @@ def compute_test_predictions(
         y_true = sub[tgt_col].astype(int).values
 
         # 1. XGBoost
+        h_xgb_meta = xgb_meta["horizons"][f"{h}s"]
+        best_iter = h_xgb_meta.get("best_iteration")
+        if isinstance(best_iter, bool) or not isinstance(best_iter, int) or best_iter < 0:
+            raise ValueError(
+                f"Missing or invalid best_iteration in XGBoost metadata for horizon {h}s: "
+                f"expected non-negative int, got {best_iter!r}."
+            )
         bst_xgb = xgb.Booster()
         bst_xgb.load_model(str(_REPO_ROOT / "ml" / "models" / "xgboost_improved" / f"xgb_horizon_{h}s.json"))
-        p_xgb_raw = bst_xgb.predict(xgb.DMatrix(X))
-        c_xgb = xgb_meta["horizons"][f"{h}s"]["calibrator"]
+        n_rounds = bst_xgb.num_boosted_rounds()
+        if best_iter >= n_rounds:
+            raise ValueError(
+                f"Invalid best_iteration={best_iter} in XGBoost metadata for horizon {h}s: "
+                f"exceeds available boosted rounds ({n_rounds})."
+            )
+        p_xgb_raw = bst_xgb.predict(xgb.DMatrix(X), iteration_range=(0, best_iter + 1))
+        c_xgb = h_xgb_meta["calibrator"]
         w_xgb, b_xgb = float(c_xgb["coef"][0][0]), float(c_xgb["intercept"][0])
         p_xgb = 1.0 / (1.0 + np.exp(-(w_xgb * p_xgb_raw + b_xgb)))
 

@@ -71,6 +71,23 @@ _RISK_TO_POLLING_TIER = {
     RiskTier.CRITICAL: 3,
 }
 
+# ---------- Operational speed/accuracy curve and tier boundary constants ----------
+
+_WALKING_SPEED_MPS = 2.5
+_BASE_SPEED_SCORE = 10.0
+_WALKING_SPEED_SLOPE = 8.0
+_WALKING_CUTOFF_SCORE = _BASE_SPEED_SCORE + (_WALKING_SPEED_MPS * _WALKING_SPEED_SLOPE)  # 30.0 (continuous at 2.5 m/s)
+_HIGH_SPEED_SLOPE = 16.0
+_MAX_SPEED_COMPONENT = 92.0  # Preserves single-dismissal (0.90x -> 82.8) de-escalation at clean GPS
+
+_CLEAN_GPS_ACCURACY_M = 5.0
+_ACCURACY_PENALTY_PER_M = 0.5
+_MAX_ACCURACY_PENALTY = 15.0
+
+_QUIESCENT_MAX_SCORE = 34.0
+_NORMAL_TRANSIT_MAX_SCORE = 64.0
+_SUSPICIOUS_MAX_SCORE = 84.0
+
 
 def _normalize_utc(dt: datetime) -> datetime:
     """Ensure datetime is timezone-aware UTC for cross-environment determinism."""
@@ -122,19 +139,25 @@ def compute_risk(
         accuracy_m = max(0.0, float(telemetry.sensor_metrics.horizontal_accuracy_m))
 
         # 1. Base locomotion score:
-        # - Stationary / slow walking (0.0 - 2.5 m/s): scales from baseline 10.0 to 30.0 (strictly QUIESCENT <= 34.0)
-        # - High-speed transit / rapid excursion (> 2.5 m/s): scales above 30.0 towards NORMAL_TRANSIT (35-64)
-        #   and SUSPICIOUS (65-84) for vehicular/sprint velocities.
-        if speed <= 2.5:
-            speed_comp = 10.0 + (speed * 8.0)
+        # - Stationary / slow walking (0.0 - 2.5 m/s): scales continuously from 10.0 to 30.0 (QUIESCENT <= 34.0)
+        # - High-speed transit / rapid excursion (> 2.5 m/s): scales continuously at 16.0 pts/(m/s)
+        #   up to 92.0, reaching CRITICAL (> 84.0) at valid vehicular/sprint speeds (>= 5.94 m/s clean GPS).
+        if speed <= _WALKING_SPEED_MPS:
+            speed_comp = _BASE_SPEED_SCORE + (speed * _WALKING_SPEED_SLOPE)
         else:
-            speed_comp = min(65.0, 30.0 + (speed - 2.5) * 10.0)
+            speed_comp = min(
+                _MAX_SPEED_COMPONENT,
+                _WALKING_CUTOFF_SCORE + (speed - _WALKING_SPEED_MPS) * _HIGH_SPEED_SLOPE,
+            )
 
         # 2. GPS dispersion / uncertainty adjustment:
         # Clean GPS (<= 5.0m accuracy error) adds 0.0 penalty.
         # Degraded accuracy (> 5.0m) adds uncertainty points up to 15.0 max.
-        if accuracy_m > 5.0:
-            acc_comp = min(15.0, (accuracy_m - 5.0) * 0.5)
+        if accuracy_m > _CLEAN_GPS_ACCURACY_M:
+            acc_comp = min(
+                _MAX_ACCURACY_PENALTY,
+                (accuracy_m - _CLEAN_GPS_ACCURACY_M) * _ACCURACY_PENALTY_PER_M,
+            )
         else:
             acc_comp = 0.0
 
@@ -149,12 +172,12 @@ def compute_risk(
     risk_score = round(min(100.0, max(0.0, raw_score * multiplier)), 1)
 
     # Map to risk_tier per specification boundaries:
-    # 0-34: QUIESCENT, 35-64: NORMAL_TRANSIT, 65-84: SUSPICIOUS, 85-100: CRITICAL
-    if risk_score <= 34.0:
+    # <= 34: QUIESCENT, <= 64: NORMAL_TRANSIT, <= 84: SUSPICIOUS, > 84: CRITICAL
+    if risk_score <= _QUIESCENT_MAX_SCORE:
         risk_tier = RiskTier.QUIESCENT
-    elif risk_score <= 64.0:
+    elif risk_score <= _NORMAL_TRANSIT_MAX_SCORE:
         risk_tier = RiskTier.NORMAL_TRANSIT
-    elif risk_score <= 84.0:
+    elif risk_score <= _SUSPICIOUS_MAX_SCORE:
         risk_tier = RiskTier.SUSPICIOUS
     else:
         risk_tier = RiskTier.CRITICAL

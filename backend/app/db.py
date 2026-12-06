@@ -10,7 +10,7 @@ from datetime import datetime, timezone, timedelta
 import os
 from pathlib import Path
 
-from sqlalchemy import Boolean, Column, DateTime, Float, Index, Integer, String, Text, select, text
+from sqlalchemy import Boolean, Column, DateTime, Float, Index, Integer, String, Text, event, select, text
 from sqlalchemy.ext.asyncio import (
     AsyncSession,
     async_sessionmaker,
@@ -25,6 +25,22 @@ _DB_PATH = Path(os.getenv("DATABASE_PATH", str(_DATA_DIR / "app.db")))
 _DB_URL = os.getenv("DATABASE_URL", f"sqlite+aiosqlite:///{_DB_PATH}")
 
 engine = create_async_engine(_DB_URL, echo=False)
+
+
+@event.listens_for(engine.sync_engine, "connect")
+def _configure_sqlite_connection(dbapi_conn, _connection_record) -> None:
+    """Apply safe SQLite concurrency PRAGMAs (busy_timeout, foreign_keys, WAL for file DBs)."""
+    cursor = dbapi_conn.cursor()
+    try:
+        cursor.execute("PRAGMA busy_timeout = 5000")
+        cursor.execute("PRAGMA foreign_keys = ON")
+        if ":memory:" not in _DB_URL:
+            cursor.execute("PRAGMA journal_mode = WAL")
+            cursor.execute("PRAGMA synchronous = NORMAL")
+    finally:
+        cursor.close()
+
+
 async_session = async_sessionmaker(
     engine, class_=AsyncSession, expire_on_commit=False
 )
@@ -48,6 +64,14 @@ class ConsentRecordRow(Base):
     end_user_granted = Column(Boolean, nullable=True)
     end_user_granted_at = Column(DateTime(timezone=True), nullable=True)
     data_retention_ack = Column(Boolean, nullable=False, default=False)
+    safe_zones_managed = Column(Boolean, nullable=False, default=False)
+    last_valid_evaluated_at = Column(DateTime(timezone=True), nullable=True)
+    last_valid_output_json = Column(Text, nullable=True)
+    last_degraded_evaluated_at = Column(DateTime(timezone=True), nullable=True)
+    last_degraded_output_json = Column(Text, nullable=True)
+    gps_degraded_since = Column(DateTime(timezone=True), nullable=True)
+    last_telemetry_received_at = Column(DateTime(timezone=True), nullable=True)
+    updated_by = Column(String, nullable=True)
 
 
 # ---------- Dismissal quarantine table ----------
@@ -69,11 +93,12 @@ class CellDismissalStateRow(Base):
 # ---------- PDR hysteresis table ----------
 
 class PDRStateRow(Base):
-    """Mirrors the PDRState dataclass. Only persists the current tier."""
+    """Mirrors the PDRState dataclass. Persists the current tier and evaluation high-water mark."""
     __tablename__ = "pdr_states"
 
     user_id = Column(String, primary_key=True)
     tier = Column(String, nullable=False, default="INDOOR_PACING")
+    last_evaluated_at = Column(DateTime(timezone=True), nullable=True)
 
 
 # ---------- Alert records table ----------
@@ -92,6 +117,11 @@ class AlertRecordRow(Base):
     dismissal_decay_clock_start = Column(DateTime(timezone=True), nullable=True)
     dismissal_count_in_window = Column(Integer, nullable=True)
     zone_id = Column(String, nullable=True, index=True)
+    dismissed_by = Column(String, nullable=True)
+    acknowledged_at = Column(DateTime(timezone=True), nullable=True)
+    acknowledged_by = Column(String, nullable=True)
+    escalated_at = Column(DateTime(timezone=True), nullable=True)
+    escalated_by = Column(String, nullable=True)
 
 
 # ---------- Risk score history table ----------
@@ -162,20 +192,25 @@ async def save_risk_history(
     polling_tier: int,
     grid_cell_id: str | None,
     raw_output_json: str,
+    session: AsyncSession | None = None,
 ) -> RiskScoreHistoryRow:
     """Persist a single computed risk output record to the history table."""
-    async with async_session() as session:
-        row = RiskScoreHistoryRow(
-            user_id=user_id,
-            timestamp=timestamp,
-            risk_tier=risk_tier,
-            risk_score=risk_score,
-            polling_tier=polling_tier,
-            grid_cell_id=grid_cell_id,
-            raw_output_json=raw_output_json,
-        )
+    row = RiskScoreHistoryRow(
+        user_id=user_id,
+        timestamp=timestamp,
+        risk_tier=risk_tier,
+        risk_score=risk_score,
+        polling_tier=polling_tier,
+        grid_cell_id=grid_cell_id,
+        raw_output_json=raw_output_json,
+    )
+    if session is not None:
         session.add(row)
-        await session.commit()
+        await session.flush()
+        return row
+    async with async_session() as own_session:
+        own_session.add(row)
+        await own_session.commit()
         return row
 
 
@@ -230,19 +265,50 @@ async def save_wearable_reading(
     heart_rate_bpm: int,
     wear_state: str = "UNKNOWN",
     sensor_status: str | None = None,
+    session: AsyncSession | None = None,
+    deduplicate_by_timestamp: bool = False,
 ) -> WearableReadingRow:
-    """Persist a single valid wearable reading."""
-    async with async_session() as session:
+    """Persist a single valid wearable reading, optionally deduplicating by (user_id, timestamp)."""
+    norm_ts = (
+        timestamp.replace(tzinfo=timezone.utc)
+        if timestamp.tzinfo is None
+        else timestamp.astimezone(timezone.utc)
+    )
+
+    async def _write(target_session: AsyncSession) -> WearableReadingRow:
+        if deduplicate_by_timestamp:
+            existing = (
+                await target_session.execute(
+                    select(WearableReadingRow)
+                    .where(
+                        WearableReadingRow.user_id == user_id,
+                        WearableReadingRow.timestamp == norm_ts,
+                    )
+                    .order_by(WearableReadingRow.id.asc())
+                    .limit(1)
+                )
+            ).scalar_one_or_none()
+            if existing is not None:
+                return existing
+
         row = WearableReadingRow(
             user_id=user_id,
-            timestamp=timestamp,
+            timestamp=norm_ts,
             heart_rate_bpm=heart_rate_bpm,
             wear_state=wear_state,
             sensor_status=sensor_status,
             created_at=datetime.now(timezone.utc),
         )
-        session.add(row)
-        await session.commit()
+        target_session.add(row)
+        await target_session.flush()
+        return row
+
+    if session is not None:
+        return await _write(session)
+
+    async with async_session() as own_session:
+        row = await _write(own_session)
+        await own_session.commit()
         return row
 
 
@@ -286,6 +352,7 @@ class LoopStateRow(Base):
     consecutive_non_looping = Column(Integer, nullable=False, default=0)
     last_pattern = Column(String, nullable=True)
     alert_tier = Column(Integer, nullable=False, default=2)
+    last_evaluated_at = Column(DateTime(timezone=True), nullable=True)
     updated_at = Column(DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc))
 
 # ---------- Group Separation State table ----------
@@ -308,13 +375,88 @@ class GroupSeparationStateRow(Base):
     updated_at = Column(DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc))
 
 
+# ---------- Identity, Ownership & Credentials tables (Batch 4N) ----------
+
+class UserRow(Base):
+    """Local authenticated human account (patient, caregiver, or technical)."""
+    __tablename__ = "users"
+
+    user_id = Column(String, primary_key=True)
+    email = Column(String, nullable=False, unique=True, index=True)
+    password_hash = Column(String, nullable=False)
+    role = Column(String, nullable=False)  # "patient" | "caregiver" | "technical"
+    display_name = Column(String, nullable=True)
+    is_active = Column(Boolean, nullable=False, default=True)
+    token_version = Column(Integer, nullable=False, default=1)
+    created_at = Column(DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc))
+
+
+class CaregiverPatientLinkRow(Base):
+    """Explicit server-side caregiver-to-patient ownership and permission level."""
+    __tablename__ = "caregiver_patient_links"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    caregiver_id = Column(String, nullable=False, index=True)
+    patient_id = Column(String, nullable=False, index=True)
+    access_level = Column(String, nullable=False, default="primary_guardian")  # primary_guardian | secondary_caregiver
+    status = Column(String, nullable=False, default="ACTIVE")  # ACTIVE | REVOKED
+    granted_by = Column(String, nullable=True)
+    created_at = Column(DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc))
+    revoked_at = Column(DateTime(timezone=True), nullable=True)
+
+    __table_args__ = (
+        Index("ix_caregiver_patient_unique", "caregiver_id", "patient_id", unique=True),
+    )
+
+
+class PatientDeviceRow(Base):
+    """Individual revocable device credential bound to a single patient."""
+    __tablename__ = "patient_devices"
+
+    device_id = Column(String, primary_key=True)
+    patient_id = Column(String, nullable=False, index=True)
+    device_name = Column(String, nullable=False, default="Primary Sensor")
+    token_hash = Column(String, nullable=False, unique=True, index=True)
+    status = Column(String, nullable=False, default="ACTIVE")  # ACTIVE | REVOKED
+    created_by = Column(String, nullable=True)
+    last_seen_at = Column(DateTime(timezone=True), nullable=True)
+    created_at = Column(DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc))
+    revoked_at = Column(DateTime(timezone=True), nullable=True)
+
+
+class RefreshSessionRow(Base):
+    """Stateful hashed HTTP-only refresh session supporting rotation and replay detection."""
+    __tablename__ = "refresh_sessions"
+
+    session_id = Column(String, primary_key=True)
+    user_id = Column(String, nullable=False, index=True)
+    token_hash = Column(String, nullable=False, unique=True, index=True)
+    expires_at = Column(DateTime(timezone=True), nullable=False)
+    revoked_at = Column(DateTime(timezone=True), nullable=True)
+    created_at = Column(DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc))
+
+
+class WsTicketRow(Base):
+    """Single-use short-lived WebSocket handshake ticket bound to actor, patient, and stream."""
+    __tablename__ = "ws_tickets"
+
+    ticket_hash = Column(String, primary_key=True)
+    actor_id = Column(String, nullable=False, index=True)
+    actor_role = Column(String, nullable=False)
+    target_patient_id = Column(String, nullable=False, index=True)
+    stream = Column(String, nullable=True)
+    token_version = Column(Integer, nullable=False)
+    expires_at = Column(DateTime(timezone=True), nullable=False)
+    used_at = Column(DateTime(timezone=True), nullable=True)
+    created_at = Column(DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc))
+
+
 
 # ---------- Lifecycle ----------
 
-async def init_db() -> None:
-    """Create the data/ directory and all tables (idempotent)."""
-    _DATA_DIR.mkdir(parents=True, exist_ok=True)
-    async with engine.begin() as conn:
+async def apply_schema_and_migrations(async_engine) -> None:
+    """Create tables and run idempotent column/index migrations on the given SQLAlchemy async engine."""
+    async with async_engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
 
         def _migrate_columns(connection):
@@ -329,8 +471,102 @@ async def init_db() -> None:
             alert_cols = [row[1] for row in res_alerts.fetchall()]
             if "zone_id" not in alert_cols:
                 connection.execute(text("ALTER TABLE alert_records ADD COLUMN zone_id TEXT"))
+            if "dismissed_by" not in alert_cols:
+                connection.execute(text("ALTER TABLE alert_records ADD COLUMN dismissed_by TEXT"))
+            if "acknowledged_at" not in alert_cols:
+                connection.execute(text("ALTER TABLE alert_records ADD COLUMN acknowledged_at DATETIME"))
+            if "acknowledged_by" not in alert_cols:
+                connection.execute(text("ALTER TABLE alert_records ADD COLUMN acknowledged_by TEXT"))
+            if "escalated_at" not in alert_cols:
+                connection.execute(text("ALTER TABLE alert_records ADD COLUMN escalated_at DATETIME"))
+            if "escalated_by" not in alert_cols:
+                connection.execute(text("ALTER TABLE alert_records ADD COLUMN escalated_by TEXT"))
+
+            res_pdr = connection.execute(text("PRAGMA table_info(pdr_states)"))
+            pdr_cols = [row[1] for row in res_pdr.fetchall()]
+            if "last_evaluated_at" not in pdr_cols:
+                connection.execute(text("ALTER TABLE pdr_states ADD COLUMN last_evaluated_at DATETIME"))
+
+            res_loop = connection.execute(text("PRAGMA table_info(loop_states)"))
+            loop_cols = [row[1] for row in res_loop.fetchall()]
+            if "last_evaluated_at" not in loop_cols:
+                connection.execute(text("ALTER TABLE loop_states ADD COLUMN last_evaluated_at DATETIME"))
+
+            res_consent = connection.execute(text("PRAGMA table_info(consent_records)"))
+            consent_cols = [row[1] for row in res_consent.fetchall()]
+            if "updated_by" not in consent_cols:
+                connection.execute(text("ALTER TABLE consent_records ADD COLUMN updated_by TEXT"))
+
+            res_ws = connection.execute(text("PRAGMA table_info(ws_tickets)"))
+            ws_cols = [row[1] for row in res_ws.fetchall()]
+            if "stream" not in ws_cols:
+                connection.execute(text("ALTER TABLE ws_tickets ADD COLUMN stream TEXT"))
+            if "safe_zones_managed" not in consent_cols:
+                connection.execute(text("ALTER TABLE consent_records ADD COLUMN safe_zones_managed BOOLEAN NOT NULL DEFAULT 0"))
+                connection.execute(
+                    text(
+                        "UPDATE consent_records SET safe_zones_managed = 1 "
+                        "WHERE EXISTS (SELECT 1 FROM safe_zones WHERE safe_zones.user_id = consent_records.user_id)"
+                    )
+                )
+            if "last_valid_evaluated_at" not in consent_cols:
+                connection.execute(text("ALTER TABLE consent_records ADD COLUMN last_valid_evaluated_at DATETIME"))
+            if "last_valid_output_json" not in consent_cols:
+                connection.execute(text("ALTER TABLE consent_records ADD COLUMN last_valid_output_json TEXT"))
+            if "last_degraded_evaluated_at" not in consent_cols:
+                connection.execute(text("ALTER TABLE consent_records ADD COLUMN last_degraded_evaluated_at DATETIME"))
+            if "last_degraded_output_json" not in consent_cols:
+                connection.execute(text("ALTER TABLE consent_records ADD COLUMN last_degraded_output_json TEXT"))
+            if "gps_degraded_since" not in consent_cols:
+                connection.execute(text("ALTER TABLE consent_records ADD COLUMN gps_degraded_since DATETIME"))
+            if "last_telemetry_received_at" not in consent_cols:
+                connection.execute(text("ALTER TABLE consent_records ADD COLUMN last_telemetry_received_at DATETIME"))
+
+            # Enforce at most one active PENDING operational alert per patient & zone for
+            # telemetry_silence / gps_degradation (defensively collapse any legacy duplicates first).
+            dup_rows = connection.execute(
+                text(
+                    "SELECT alert_id, user_id, zone_id FROM alert_records "
+                    "WHERE status = 'PENDING' AND zone_id IN ('telemetry_silence', 'gps_degradation') "
+                    "ORDER BY user_id ASC, zone_id ASC, timestamp DESC, alert_id ASC"
+                )
+            ).fetchall()
+            seen_ops: set[tuple[str, str]] = set()
+            for r_alert_id, r_uid, r_zid in dup_rows:
+                key = (r_uid, r_zid)
+                if key in seen_ops:
+                    connection.execute(
+                        text("UPDATE alert_records SET status = 'AUTO_RESOLVED' WHERE alert_id = :aid"),
+                        {"aid": r_alert_id},
+                    )
+                else:
+                    seen_ops.add(key)
+
+            connection.execute(
+                text(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS ix_alert_records_pending_ops_unique "
+                    "ON alert_records (user_id, zone_id) "
+                    "WHERE status = 'PENDING' AND zone_id IN ('telemetry_silence', 'gps_degradation')"
+                )
+            )
 
         await conn.run_sync(_migrate_columns)
+
+
+async def init_db() -> None:
+    """Create the data/ directory and all tables (idempotent)."""
+    _DATA_DIR.mkdir(parents=True, exist_ok=True)
+    await apply_schema_and_migrations(engine)
+
+
+async def check_db_health() -> bool:
+    """Verify SQLite database read/query readiness without mutating application state."""
+    try:
+        async with async_session() as session:
+            await session.execute(text("SELECT 1"))
+        return True
+    except Exception:
+        return False
 
 
 async def dispose_engine() -> None:

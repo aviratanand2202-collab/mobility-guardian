@@ -17,7 +17,8 @@ Key Safety Invariants:
 """
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from contextlib import asynccontextmanager
+from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 import json
 import logging
@@ -26,12 +27,14 @@ from typing import Any, Dict, List, Optional, Tuple
 from uuid import uuid4
 
 from sqlalchemy import select, desc
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db import (
     async_session,
     init_db,
     AlertRecordRow,
     CompanionSessionRow,
+    ConsentRecordRow,
     GroupSeparationStateRow,
     RiskScoreHistoryRow,
     WearableReadingRow,
@@ -108,9 +111,21 @@ class GroupSeparationResult:
     consecutive_separated: int
     consecutive_united: int
     message: str
+    pending_ws_alert: Optional[Dict[str, Any]] = field(default=None, repr=False)
 
     def to_dict(self) -> Dict[str, Any]:
-        return asdict(self)
+        d = asdict(self)
+        d.pop("pending_ws_alert", None)
+        return d
+
+
+@asynccontextmanager
+async def _borrow_or_create_group_session(shared_session: Optional[AsyncSession]):
+    if shared_session is not None:
+        yield shared_session, False
+    else:
+        async with async_session() as own_session:
+            yield own_session, True
 
 
 async def evaluate_group_separation(
@@ -121,6 +136,9 @@ async def evaluate_group_separation(
     patient_timestamp: datetime,
     patient_is_degraded: bool = False,
     config: GroupSeparationConfig = DEFAULT_SEPARATION_CONFIG,
+    patient_wearable: Optional[Dict[str, Any]] = None,
+    session: Optional[AsyncSession] = None,
+    defer_ws: bool = False,
 ) -> GroupSeparationResult:
     """
     Evaluate group separation and wearable physiological corroboration.
@@ -130,7 +148,21 @@ async def evaluate_group_separation(
         patient_timestamp = patient_timestamp.replace(tzinfo=timezone.utc)
 
     # 1. Enforce patient authorization / consent
-    if not await is_consented(patient_id):
+    if session is not None:
+        c_row = (
+            await session.execute(
+                select(ConsentRecordRow).where(ConsentRecordRow.user_id == patient_id)
+            )
+        ).scalar_one_or_none()
+        consented = bool(
+            c_row is not None
+            and c_row.guardian_granted
+            and (not c_row.end_user_consent_applicable or bool(c_row.end_user_granted))
+        )
+    else:
+        consented = await is_consented(patient_id)
+
+    if not consented:
         return GroupSeparationResult(
             status="CONSENT_NOT_GRANTED",
             patient_id=patient_id,
@@ -150,8 +182,8 @@ async def evaluate_group_separation(
         )
 
     # 2. Fetch active companion session
-    async with async_session() as session:
-        comp_res = await session.execute(
+    async with _borrow_or_create_group_session(session) as (read_session, _):
+        comp_res = await read_session.execute(
             select(CompanionSessionRow).where(
                 CompanionSessionRow.patient_id == patient_id,
                 CompanionSessionRow.status == "ACTIVE",
@@ -212,11 +244,11 @@ async def evaluate_group_separation(
     comp_acc = comp_row.last_companion_accuracy_m or 5.0
 
     if comp_row.companion_user_id:
-        async with async_session() as session:
-            comp_hist_res = await session.execute(
+        async with _borrow_or_create_group_session(session) as (hist_read_session, _):
+            comp_hist_res = await hist_read_session.execute(
                 select(RiskScoreHistoryRow)
                 .where(RiskScoreHistoryRow.user_id == comp_row.companion_user_id)
-                .order_by(desc(RiskScoreHistoryRow.timestamp))
+                .order_by(desc(RiskScoreHistoryRow.timestamp), desc(RiskScoreHistoryRow.id))
                 .limit(1)
             )
             comp_hist = comp_hist_res.scalar_one_or_none()
@@ -305,8 +337,10 @@ async def evaluate_group_separation(
     hr_z_score = None
     is_arousal = False
 
-    async with async_session() as session:
-        state_res = await session.execute(
+    pending_ws_alert: Optional[Dict[str, Any]] = None
+
+    async with _borrow_or_create_group_session(session) as (tx_session, owns_tx):
+        state_res = await tx_session.execute(
             select(GroupSeparationStateRow).where(GroupSeparationStateRow.patient_id == patient_id)
         )
         state_row = state_res.scalar_one_or_none()
@@ -323,8 +357,30 @@ async def evaluate_group_separation(
                 last_evaluated_at=patient_timestamp,
                 updated_at=now,
             )
-            session.add(state_row)
-            await session.flush()
+            tx_session.add(state_row)
+            await tx_session.flush()
+        else:
+            last_eval = state_row.last_evaluated_at
+            if last_eval is not None and last_eval.tzinfo is None:
+                last_eval = last_eval.replace(tzinfo=timezone.utc)
+            if last_eval is not None and patient_timestamp <= last_eval:
+                return GroupSeparationResult(
+                    status=state_row.status,
+                    patient_id=patient_id,
+                    companion_id=companion_id,
+                    distance_m=state_row.last_distance_m,
+                    action="NONE",
+                    alert_id=state_row.active_alert_id,
+                    alert_tier=None,
+                    heart_rate_evaluated=False,
+                    heart_rate_bpm=None,
+                    heart_rate_provenance=None,
+                    heart_rate_z_score=None,
+                    is_physiological_arousal=False,
+                    consecutive_separated=state_row.consecutive_separated,
+                    consecutive_united=state_row.consecutive_united,
+                    message="Duplicate or out-of-order telemetry timestamp ignored; separation state held.",
+                )
 
         # Update distance and timestamp
         state_row.last_distance_m = distance_m
@@ -356,7 +412,7 @@ async def evaluate_group_separation(
         # -------------------------------------------------------------
         if state_row.status == "SEPARATED":
             # 7. Evaluate separated person's heart rate
-            wear_res = await session.execute(
+            wear_res = await tx_session.execute(
                 select(WearableReadingRow)
                 .where(WearableReadingRow.user_id == patient_id)
                 .order_by(desc(WearableReadingRow.timestamp))
@@ -366,17 +422,47 @@ async def evaluate_group_separation(
 
             target_tier = 2  # Default SUSPICIOUS for separation without arousal
 
-            if latest_wear and latest_wear.heart_rate_bpm is not None:
-                wear_ts = latest_wear.timestamp if latest_wear.timestamp.tzinfo is not None else latest_wear.timestamp.replace(tzinfo=timezone.utc)
-                wear_age_sec = (now - wear_ts).total_seconds()
-                hr_provenance = latest_wear.sensor_status or "NOMINAL"
-                hr_bpm = latest_wear.heart_rate_bpm
+            wear_bpm = latest_wear.heart_rate_bpm if latest_wear is not None else None
+            wear_ts = (
+                latest_wear.timestamp
+                if (latest_wear is not None and latest_wear.timestamp.tzinfo is not None)
+                else (latest_wear.timestamp.replace(tzinfo=timezone.utc) if latest_wear is not None else None)
+            )
+            wear_state_val = latest_wear.wear_state if latest_wear is not None else None
+            wear_sensor_status = latest_wear.sensor_status if latest_wear is not None else None
+            pending_on_wrist_bpm: Optional[int] = None
 
-                if wear_age_sec <= config.max_reading_age_sec and latest_wear.wear_state == "ON_WRIST":
+            if patient_wearable and patient_wearable.get("heart_rate_bpm") is not None:
+                pw_ts = patient_wearable.get("timestamp")
+                if isinstance(pw_ts, str):
+                    pw_ts = datetime.fromisoformat(pw_ts.replace("Z", "+00:00"))
+                if pw_ts is not None and pw_ts.tzinfo is None:
+                    pw_ts = pw_ts.replace(tzinfo=timezone.utc)
+                pw_state = str(patient_wearable.get("wear_state") or "UNKNOWN").upper()
+                if pw_ts is not None and (wear_ts is None or pw_ts >= wear_ts):
+                    wear_bpm = int(patient_wearable["heart_rate_bpm"])
+                    wear_ts = pw_ts
+                    wear_state_val = pw_state
+                    wear_sensor_status = patient_wearable.get("sensor_status")
+                    if pw_state == "ON_WRIST" and (
+                        latest_wear is None or pw_ts > (
+                            latest_wear.timestamp
+                            if latest_wear.timestamp.tzinfo is not None
+                            else latest_wear.timestamp.replace(tzinfo=timezone.utc)
+                        )
+                    ):
+                        pending_on_wrist_bpm = wear_bpm
+
+            if wear_bpm is not None and wear_ts is not None:
+                wear_age_sec = (now - wear_ts).total_seconds()
+                hr_provenance = wear_sensor_status or "NOMINAL"
+                hr_bpm = wear_bpm
+
+                if wear_age_sec <= config.max_reading_age_sec and wear_state_val == "ON_WRIST":
                     hr_evaluated = True
 
                     # Query baseline readings
-                    hist_res = await session.execute(
+                    hist_res = await tx_session.execute(
                         select(WearableReadingRow.heart_rate_bpm)
                         .where(
                             WearableReadingRow.user_id == patient_id,
@@ -385,7 +471,10 @@ async def evaluate_group_separation(
                         .order_by(desc(WearableReadingRow.timestamp))
                         .limit(50)
                     )
-                    hr_values = hist_res.scalars().all()
+                    hr_values = list(hist_res.scalars().all())
+                    if pending_on_wrist_bpm is not None:
+                        hr_values = [pending_on_wrist_bpm] + hr_values
+                        hr_values = hr_values[:50]
 
                     if len(hr_values) >= 5:
                         mean_hr = sum(hr_values) / len(hr_values)
@@ -406,13 +495,17 @@ async def evaluate_group_separation(
             # Manage persistent AlertRecord
             active_alert = None
             if state_row.active_alert_id:
-                alert_res = await session.execute(
+                alert_res = await tx_session.execute(
                     select(AlertRecordRow).where(AlertRecordRow.alert_id == state_row.active_alert_id)
                 )
                 active_alert = alert_res.scalar_one_or_none()
 
-            if active_alert and active_alert.status == AlertStatus.PENDING.value:
-                # Update existing pending alert location and escalate if physiological arousal
+            if active_alert and active_alert.status in (
+                AlertStatus.PENDING.value,
+                AlertStatus.ACKNOWLEDGED.value,
+                AlertStatus.ESCALATED.value,
+            ):
+                # Update existing active alert location and tier without duplicating or reverting status
                 active_alert.timestamp = patient_timestamp
                 active_alert.grid_cell_id = grid_cell_id
                 if target_tier > active_alert.alert_tier:
@@ -427,8 +520,16 @@ async def evaluate_group_separation(
                     alert_tier=active_alert.alert_tier,
                     status=AlertStatus(active_alert.status),
                     zone_id=active_alert.zone_id,
+                    acknowledged_at=getattr(active_alert, "acknowledged_at", None),
+                    acknowledged_by=getattr(active_alert, "acknowledged_by", None),
+                    escalated_at=getattr(active_alert, "escalated_at", None),
+                    escalated_by=getattr(active_alert, "escalated_by", None),
                 )
-                await push_alert_update(patient_id, alert_rec.model_dump(mode="json"))
+                pending_ws_alert = alert_rec.model_dump(mode="json")
+            elif active_alert and active_alert.status == AlertStatus.DISMISSED_SAFE.value:
+                # Episode alert was dismissed by caregiver; suppress recreation during the same episode.
+                action = "NONE"
+                alert_id = active_alert.alert_id
             else:
                 # Create single persistent alert
                 new_alert_id = uuid4().hex
@@ -441,7 +542,7 @@ async def evaluate_group_separation(
                     status=AlertStatus.PENDING.value,
                     zone_id="group_separation",
                 )
-                session.add(new_alert)
+                tx_session.add(new_alert)
                 state_row.active_alert_id = new_alert_id
                 action = "ALERT_TRIGGERED"
                 alert_id = new_alert_id
@@ -454,14 +555,14 @@ async def evaluate_group_separation(
                     status=AlertStatus(new_alert.status),
                     zone_id=new_alert.zone_id,
                 )
-                await push_alert_update(patient_id, alert_rec.model_dump(mode="json"))
+                pending_ws_alert = alert_rec.model_dump(mode="json")
 
         # -------------------------------------------------------------
         # Case B: Confirmed Reunification (WITH_COMPANION) -> Auto-Resolve Alert
         # -------------------------------------------------------------
         elif state_row.status == "WITH_COMPANION":
             if state_row.active_alert_id:
-                alert_res = await session.execute(
+                alert_res = await tx_session.execute(
                     select(AlertRecordRow).where(AlertRecordRow.alert_id == state_row.active_alert_id)
                 )
                 active_alert = alert_res.scalar_one_or_none()
@@ -479,14 +580,20 @@ async def evaluate_group_separation(
                         status=AlertStatus(active_alert.status),
                         zone_id=active_alert.zone_id,
                     )
-                    await push_alert_update(patient_id, alert_rec.model_dump(mode="json"))
+                    pending_ws_alert = alert_rec.model_dump(mode="json")
                 state_row.active_alert_id = None
 
-        await session.commit()
+        if owns_tx:
+            await tx_session.commit()
+        else:
+            await tx_session.flush()
 
         status_text = state_row.status
         consec_sep = state_row.consecutive_separated
         consec_uni = state_row.consecutive_united
+
+    if pending_ws_alert is not None and not defer_ws and session is None:
+        await push_alert_update(patient_id, pending_ws_alert)
 
     msg = (
         f"Group status: {status_text} (Distance: {distance_m:.1f}m)."
@@ -510,4 +617,5 @@ async def evaluate_group_separation(
         consecutive_separated=consec_sep,
         consecutive_united=consec_uni,
         message=msg,
+        pending_ws_alert=pending_ws_alert if (defer_ws or session is not None) else None,
     )

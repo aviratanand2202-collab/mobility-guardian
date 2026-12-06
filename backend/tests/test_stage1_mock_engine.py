@@ -114,7 +114,7 @@ def test_valid_signal_high_speed_and_determinism(client: TestClient):
     assert r1.status_code == 200
     data1 = r1.json()
 
-    # Verify risk_tier reflects high speed (speed_mps 6.5 -> speed_comp 60.0 -> score >= 60)
+    # Verify risk_tier reflects high speed (speed_mps 6.5 -> capped speed_comp 92.0 -> CRITICAL)
     assert data1["risk_tier"] in ("SUSPICIOUS", "CRITICAL")
     assert 0 <= data1["risk_score"] <= 100
     assert data1["user_id"] == user_id
@@ -391,3 +391,223 @@ def test_risk_score_output_includes_location():
     assert out.location.lat == 37.7749
     assert out.location.lng == -122.4194
     assert out.location.altitude_m == 12.5
+
+
+# ---------------------------------------------------------------
+# Batch 4C Chunk 2: Speed curve, accuracy bounds, tier boundaries & downstream checks
+# ---------------------------------------------------------------
+
+def _make_valid_telemetry(
+    *,
+    user_id: str = "u_curve",
+    speed_mps: float = 0.0,
+    accuracy_m: float = 4.0,
+    battery_pct: int = 85,
+    signal_state: SignalState = SignalState.VALID,
+) -> TelemetryPayload:
+    return TelemetryPayload(
+        user_id=user_id,
+        timestamp=datetime(2026, 10, 19, 12, 0, 0, tzinfo=timezone.utc),
+        location=Location(lat=51.5074, lng=-0.1278),
+        sensor_metrics=SensorMetrics(
+            horizontal_accuracy_m=accuracy_m,
+            speed_mps=speed_mps,
+            heading_deg=90.0,
+            battery_pct=battery_pct,
+        ),
+        signal_status=SignalStatus(state=signal_state),
+    )
+
+
+def _expected_tier_for_score(score: float) -> RiskTier:
+    if score <= 34.0:
+        return RiskTier.QUIESCENT
+    if score <= 64.0:
+        return RiskTier.NORMAL_TRANSIT
+    if score <= 84.0:
+        return RiskTier.SUSPICIOUS
+    return RiskTier.CRITICAL
+
+
+def test_speed_curve_continuity_monotonicity_cap_and_ordinary_preservation():
+    """Verify speed curve is continuous at 2.5 m/s, monotonic, preserves walking, and caps at 92.0."""
+    expected_points = [
+        (0.0, 10.0, RiskTier.QUIESCENT),
+        (0.9, 17.2, RiskTier.QUIESCENT),
+        (2.0, 26.0, RiskTier.QUIESCENT),
+        (2.49, 29.9, RiskTier.QUIESCENT),
+        (2.5, 30.0, RiskTier.QUIESCENT),
+        (2.51, 30.2, RiskTier.QUIESCENT),
+        (3.0, 38.0, RiskTier.NORMAL_TRANSIT),
+        (4.0, 54.0, RiskTier.NORMAL_TRANSIT),
+        (5.0, 70.0, RiskTier.SUSPICIOUS),
+        (6.0, 86.0, RiskTier.CRITICAL),
+        (6.375, 92.0, RiskTier.CRITICAL),
+        (7.0, 92.0, RiskTier.CRITICAL),
+        (12.0, 92.0, RiskTier.CRITICAL),
+    ]
+    prev_score = -1.0
+    for speed, exp_score, exp_tier in expected_points:
+        out = compute_risk(_make_valid_telemetry(speed_mps=speed, accuracy_m=4.0), None)
+        assert out.risk_score == pytest.approx(exp_score, abs=1e-9), f"speed={speed}"
+        assert out.risk_tier == exp_tier, f"speed={speed}"
+        assert out.risk_score >= prev_score, f"Non-monotonic at speed={speed}"
+        prev_score = out.risk_score
+
+    # Continuity around 2.5 m/s transition and 6.375 m/s cap
+    below = compute_risk(_make_valid_telemetry(speed_mps=2.499, accuracy_m=4.0), None)
+    exact = compute_risk(_make_valid_telemetry(speed_mps=2.5, accuracy_m=4.0), None)
+    above = compute_risk(_make_valid_telemetry(speed_mps=2.501, accuracy_m=4.0), None)
+    assert exact.risk_score == 30.0
+    assert abs(above.risk_score - below.risk_score) <= 0.1
+
+
+@pytest.mark.parametrize(
+    "accuracy_m,expected_score",
+    [
+        (0.0, 10.0),   # best accuracy
+        (3.0, 10.0),   # clean GPS
+        (5.0, 10.0),   # exact clean boundary
+        (5.2, 10.1),   # immediately above 5.0m
+        (15.0, 15.0),  # mid uncertainty (+5.0)
+        (25.0, 20.0),  # poor but accepted (+10.0)
+        (35.0, 25.0),  # accuracy cap reached (+15.0)
+        (60.0, 25.0),  # extreme uncertainty stays capped (+15.0)
+    ],
+)
+def test_gps_accuracy_contribution_boundaries_and_degraded_safeguard(accuracy_m, expected_score):
+    """Verify accuracy contribution boundaries [0, 15], final score clamping, and degraded GPS immunity."""
+    out = compute_risk(_make_valid_telemetry(speed_mps=0.0, accuracy_m=accuracy_m), None)
+    assert out.risk_score == pytest.approx(expected_score, abs=1e-9)
+    assert out.risk_tier == _expected_tier_for_score(out.risk_score)
+
+    # Final clamp: max speed (92.0) + max accuracy penalty (15.0) clamps to 100.0 CRITICAL
+    clamped = compute_risk(_make_valid_telemetry(speed_mps=8.0, accuracy_m=50.0), None)
+    assert clamped.risk_score == 100.0
+    assert clamped.risk_tier == RiskTier.CRITICAL
+
+    # Degraded GPS with high speed and high inaccuracy must NOT use VALID speed/accuracy curve or hit CRITICAL
+    deg_q = compute_risk(
+        _make_valid_telemetry(speed_mps=8.0, accuracy_m=50.0, signal_state=SignalState.DEGRADED_SIGNAL),
+        None,
+    )
+    assert deg_q.risk_score == 15.0
+    assert deg_q.risk_tier == RiskTier.QUIESCENT
+
+    deg_u = compute_risk(
+        _make_valid_telemetry(speed_mps=8.0, accuracy_m=50.0, signal_state=SignalState.DEGRADED_SIGNAL),
+        PDRTierState.UNTRACKED_DISPLACEMENT,
+    )
+    assert deg_u.risk_score == 75.0
+    assert deg_u.risk_tier == RiskTier.SUSPICIOUS
+
+
+def test_missing_or_invalid_gps_accuracy_rejected(client: TestClient):
+    """Missing, negative, NaN, and Inf horizontal_accuracy_m are rejected at schema/API boundaries."""
+    from pydantic import ValidationError
+
+    for bad_acc in (-0.1, float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(ValidationError):
+            SensorMetrics(horizontal_accuracy_m=bad_acc, speed_mps=1.0, heading_deg=0.0, battery_pct=80)
+
+    user_id = "u_bad_acc"
+    _grant_consent(client, user_id)
+    bad_payload = {
+        "user_id": user_id,
+        "timestamp": "2026-10-19T12:00:00Z",
+        "location": {"lat": 51.5074, "lng": -0.1278},
+        "sensor_metrics": {"speed_mps": 1.0, "heading_deg": 0.0, "battery_pct": 80},
+        "signal_status": {"state": "VALID"},
+    }
+    assert client.post("/api/telemetry/ingest", json=bad_payload).status_code == 422
+    bad_payload["sensor_metrics"]["horizontal_accuracy_m"] = -5.0
+    assert client.post("/api/telemetry/ingest", json=bad_payload).status_code == 422
+
+
+@pytest.mark.parametrize(
+    "speed_mps,expected_score,expected_tier",
+    [
+        (2.75, 34.0, RiskTier.QUIESCENT),       # QUIESCENT upper boundary
+        (2.76, 34.2, RiskTier.NORMAL_TRANSIT),  # just above 34.0
+        (4.625, 64.0, RiskTier.NORMAL_TRANSIT), # NORMAL_TRANSIT upper boundary
+        (4.635, 64.2, RiskTier.SUSPICIOUS),     # just above 64.0
+        (5.875, 84.0, RiskTier.SUSPICIOUS),     # SUSPICIOUS upper boundary
+        (5.885, 84.2, RiskTier.CRITICAL),       # just above 84.0
+    ],
+)
+def test_tier_boundaries_and_score_tier_consistency(speed_mps, expected_score, expected_tier):
+    """Verify exact tier boundaries (<=34, <=64, <=84, >84) and score-to-tier agreement."""
+    out = compute_risk(_make_valid_telemetry(speed_mps=speed_mps, accuracy_m=4.0), None)
+    assert out.risk_score == pytest.approx(expected_score, abs=1e-9)
+    assert out.risk_tier == expected_tier
+    assert out.risk_tier == _expected_tier_for_score(out.risk_score)
+
+
+def test_downstream_critical_last_gasp_dismissal_and_recovery_lifecycle(client: TestClient):
+    """End-to-end downstream verification: LAST_GASP vs non-CRITICAL polling, Tier 3 alert creation,
+    dismissal de-escalation without stale CRITICAL persistence, and clean recovery when speed drops."""
+    user_id = "u_downstream_lifecycle"
+    _grant_consent(client, user_id)
+
+    def _post(speed_mps: float, accuracy_m: float, battery_pct: int, sec: int):
+        payload = {
+            "user_id": user_id,
+            "timestamp": f"2026-10-19T12:{sec // 60:02d}:{sec % 60:02d}Z",
+            "location": {"lat": 51.5074, "lng": -0.1278},
+            "sensor_metrics": {
+                "horizontal_accuracy_m": accuracy_m,
+                "speed_mps": speed_mps,
+                "heading_deg": 90.0,
+                "battery_pct": battery_pct,
+            },
+            "signal_status": {"state": "VALID"},
+        }
+        r = client.post("/api/telemetry/ingest", json=payload)
+        assert r.status_code == 200
+        return r.json()
+
+    # 1. Non-CRITICAL (walking) even at low battery does NOT trigger LAST_GASP or alerts
+    d_walk = _post(speed_mps=1.2, accuracy_m=4.0, battery_pct=2, sec=0)
+    assert d_walk["risk_tier"] == "QUIESCENT"
+    assert d_walk["polling_instruction"]["mode"] == "CONTINUOUS"
+    assert d_walk["battery_override_active"] is False
+    assert client.get(f"/api/alerts/user/{user_id}").json() == []
+
+    # 2. High speed (6.5 m/s) + low battery (< 5%) -> CRITICAL + LAST_GASP + Tier 3 PENDING alert
+    d_crit = _post(speed_mps=6.5, accuracy_m=4.0, battery_pct=3, sec=10)
+    assert d_crit["risk_tier"] == "CRITICAL"
+    assert d_crit["risk_score"] == 92.0
+    assert d_crit["polling_tier"] == 3
+    assert d_crit["polling_instruction"]["mode"] == "LAST_GASP"
+    assert d_crit["battery_override_active"] is True
+
+    alerts_after_crit = client.get(f"/api/alerts/user/{user_id}").json()
+    assert len(alerts_after_crit) == 1
+    assert alerts_after_crit[0]["status"] == "PENDING"
+    assert alerts_after_crit[0]["alert_tier"] == 3
+
+    # 3. Genuine recovery (speed subsides to 1.0 m/s) clears CRITICAL operational output immediately
+    #    without generating extra alerts, and does not keep LAST_GASP active.
+    d_rec = _post(speed_mps=1.0, accuracy_m=4.0, battery_pct=3, sec=20)
+    assert d_rec["risk_tier"] == "QUIESCENT"
+    assert d_rec["risk_score"] == 18.0
+    assert d_rec["polling_tier"] == 0
+    assert d_rec["polling_instruction"]["mode"] == "CONTINUOUS"
+    assert d_rec["predicted_lead_time_sec"] is None
+    assert len(client.get(f"/api/alerts/user/{user_id}").json()) == 1
+
+    # 4. Dismiss the Tier 3 alert, then verify cell suppression drops 7.0 m/s to SUSPICIOUS (82.8)
+    #    while DISMISSED_SAFE remains dismissed and does not recreate a CRITICAL Tier 3 alert.
+    alert_id = alerts_after_crit[0]["alert_id"]
+    d_resp = client.post(f"/api/alerts/{alert_id}/dismiss")
+    assert d_resp.status_code == 200
+    assert d_resp.json()["status"] == "dismissed"
+
+    d_post_dismiss = _post(speed_mps=7.0, accuracy_m=4.5, battery_pct=3, sec=30)
+    assert d_post_dismiss["risk_score"] == pytest.approx(round(92.0 * 0.90, 1))
+    assert d_post_dismiss["risk_tier"] == "SUSPICIOUS"
+    assert d_post_dismiss["polling_instruction"]["mode"] == "PULSE"
+    dismissed_record = client.get(f"/api/alerts/{alert_id}").json()
+    assert dismissed_record["status"] == "DISMISSED_SAFE"
+    all_alerts = client.get(f"/api/alerts/user/{user_id}").json()
+    assert all(a["alert_tier"] != 3 or a["status"] == "DISMISSED_SAFE" for a in all_alerts)
