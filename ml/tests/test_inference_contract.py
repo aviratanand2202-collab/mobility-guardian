@@ -25,6 +25,7 @@ Verifies Chunk 4 Requirements:
 """
 
 import hashlib
+import math
 from pathlib import Path
 import pandas as pd
 import pytest
@@ -316,12 +317,30 @@ def test_decision_layer_does_not_alter_xgboost_predictions(engine):
     )
     assert out1["risk_tier"] == out2["risk_tier"] == out3["risk_tier"]
 
-    # Only contextual decision state changes
+    # Only contextual decision state changes based on geospatial context without altering ML predictions
     assert out2["safe_area_state"] == "INSIDE_SAFE_AREA"
     assert out3["safe_area_state"] == "OUTSIDE_SAFE_AREA"
-    # Behavioral dominance: because behavioral risk is SUSPICIOUS, it correctly overrides safe area in both
-    assert out2["decision_state"] == DecisionState.SUSPICIOUS.value
-    assert out3["decision_state"] == DecisionState.SUSPICIOUS.value
+    assert out2["risk_tier"] == "NORMAL_TRANSIT"
+    assert out2["decision_state"] == DecisionState.SAFE_NORMAL.value
+    assert out3["decision_state"] == DecisionState.OUTSIDE_SAFE_AREA.value
+
+    # Verify SUSPICIOUS behavioral ML tier dominates safe-area context without altering ML outputs
+    orig_cal = engine.calibrators[120]
+    try:
+        logit_susp = math.log(0.72 / (1.0 - 0.72))
+        engine.calibrators[120] = {"coef": [[0.0]], "intercept": [logit_susp], "classes": [0, 1]}
+        out_susp_none = engine.predict_window(sample_win, horizon_sec=120)
+        out_susp_in = engine.predict_window(sample_win, horizon_sec=120, safe_area=safe_area_inside)
+        out_susp_out = engine.predict_window(sample_win, horizon_sec=120, safe_area=safe_area_outside)
+
+        assert out_susp_none["risk_tier"] == out_susp_in["risk_tier"] == out_susp_out["risk_tier"] == "SUSPICIOUS"
+        assert out_susp_none["risk_score"] == out_susp_in["risk_score"] == out_susp_out["risk_score"]
+        assert out_susp_in["safe_area_state"] == "INSIDE_SAFE_AREA"
+        assert out_susp_out["safe_area_state"] == "OUTSIDE_SAFE_AREA"
+        assert out_susp_in["decision_state"] == DecisionState.SUSPICIOUS.value
+        assert out_susp_out["decision_state"] == DecisionState.SUSPICIOUS.value
+    finally:
+        engine.calibrators[120] = orig_cal
 
 
 # ==============================================================================
@@ -448,6 +467,8 @@ def test_streaming_telemetry_full_window_evaluates_inference(engine):
     engine.point_buffers.pop(u_id, None)
     engine.window_histories.pop(u_id, None)
     engine.last_risk_outputs.pop(u_id, None)
+    engine.trajectory_history_buffers.pop(u_id, None)
+    engine.last_valid_timestamps.pop(u_id, None)
 
     timestamps = [
         "2026-10-11T12:00:00Z",
@@ -549,6 +570,8 @@ def test_streaming_telemetry_malformed_location(engine):
     """Verify that empty location dictionary is handled gracefully without exception."""
     u_id = "stream_user_malformed"
     engine.point_buffers.pop(u_id, None)
+    engine.trajectory_history_buffers.pop(u_id, None)
+    engine.last_valid_timestamps.pop(u_id, None)
 
     reading = {
         "user_id": u_id,
@@ -570,13 +593,16 @@ def test_streaming_telemetry_malformed_location(engine):
 
 
 def test_streaming_telemetry_sparse_points_insufficient_evidence(engine):
-    """Verify that elapsed time >= 120s with fewer than 3 points remains INSUFFICIENT_EVIDENCE
-    until the 3rd point arrives to fulfill the min_points_per_window contract."""
+    """Verify that sparse buckets (< 3 points) remain INSUFFICIENT_EVIDENCE across 120s boundaries
+    and never merge points across separate 120s grid windows."""
     u_id = "stream_user_sparse"
     engine.point_buffers.pop(u_id, None)
     engine.window_histories.pop(u_id, None)
+    engine.trajectory_history_buffers.pop(u_id, None)
+    engine.last_valid_timestamps.pop(u_id, None)
+    engine.segment_start_timestamps.pop(u_id, None)
 
-    # Point 1 at t=0s
+    # Point 1 at t=0s (bucket 0: [12:00, 12:02))
     r1 = {
         "user_id": u_id,
         "timestamp": "2026-10-11T12:00:00Z",
@@ -587,7 +613,7 @@ def test_streaming_telemetry_sparse_points_insufficient_evidence(engine):
     out1 = engine.predict_telemetry_reading(r1)
     assert out1["decision_state"] == "INSUFFICIENT_EVIDENCE"
 
-    # Point 2 at t=130s (> 120s elapsed, but only 2 points < min_points_per_window=3)
+    # Point 2 at t=130s (bucket 1: [12:02, 12:04)): closes sparse bucket 0 (1 pt < 3) cleanly
     r2 = {
         "user_id": u_id,
         "timestamp": "2026-10-11T12:02:10Z",
@@ -598,9 +624,9 @@ def test_streaming_telemetry_sparse_points_insufficient_evidence(engine):
     out2 = engine.predict_telemetry_reading(r2)
     assert out2["decision_state"] == "INSUFFICIENT_EVIDENCE"
     assert out2["trigger_state"]["status"] == "ACCUMULATING_WINDOW"
-    assert out2["kinematic_features"]["points_accumulated"] == 2
+    assert out2["kinematic_features"]["points_accumulated"] == 1
 
-    # Point 3 at t=140s (now 3 points and elapsed >= 120s: window evaluation must trigger)
+    # Point 3 & 4 inside bucket 1 (t=140s, t=180s -> 3 pts in bucket 1, still open)
     r3 = {
         "user_id": u_id,
         "timestamp": "2026-10-11T12:02:20Z",
@@ -609,8 +635,32 @@ def test_streaming_telemetry_sparse_points_insufficient_evidence(engine):
         "signal_status": {"state": "VALID"},
     }
     out3 = engine.predict_telemetry_reading(r3)
-    assert out3["trigger_state"]["calibrated_probability"] is not None
-    assert 0.0 <= out3["risk_score"] <= 100.0
+    assert out3["decision_state"] == "INSUFFICIENT_EVIDENCE"
+    assert out3["kinematic_features"]["points_accumulated"] == 2
+
+    r4 = {
+        "user_id": u_id,
+        "timestamp": "2026-10-11T12:03:00Z",
+        "location": {"lat": 39.9830, "lng": 116.3130},
+        "sensor_metrics": {"horizontal_accuracy_m": 5.0, "speed_mps": 1.0, "heading_deg": 0.0, "battery_pct": 80},
+        "signal_status": {"state": "VALID"},
+    }
+    out4 = engine.predict_telemetry_reading(r4)
+    assert out4["decision_state"] == "INSUFFICIENT_EVIDENCE"
+    assert out4["kinematic_features"]["points_accumulated"] == 3
+
+    # Point 5 at t=240s (bucket 2): closes 3-point bucket 1 ([12:02, 12:04)) and triggers evaluation
+    r5 = {
+        "user_id": u_id,
+        "timestamp": "2026-10-11T12:04:00Z",
+        "location": {"lat": 39.9840, "lng": 116.3140},
+        "sensor_metrics": {"horizontal_accuracy_m": 5.0, "speed_mps": 1.0, "heading_deg": 0.0, "battery_pct": 80},
+        "signal_status": {"state": "VALID"},
+    }
+    out5 = engine.predict_telemetry_reading(r5)
+    assert out5["trigger_state"]["calibrated_probability"] is not None
+    assert 0.0 <= out5["risk_score"] <= 100.0
+    assert out5["metadata"]["window_index"] == 1
     assert len(engine.window_histories.get(u_id, [])) == 1
 
 
@@ -621,6 +671,8 @@ def test_streaming_telemetry_consecutive_windows_lag_features(engine):
     engine.point_buffers.pop(u_id, None)
     engine.window_histories.pop(u_id, None)
     engine.last_risk_outputs.pop(u_id, None)
+    engine.trajectory_history_buffers.pop(u_id, None)
+    engine.last_valid_timestamps.pop(u_id, None)
 
     # Window 1: 5 points spanning 120s
     w1_times = [
@@ -689,6 +741,8 @@ def test_streaming_telemetry_normal_complete_window_acceptable_gaps(engine):
     engine.window_histories.pop(u_id, None)
     engine.last_risk_outputs.pop(u_id, None)
     engine.user_segment_indices.pop(u_id, None)
+    engine.trajectory_history_buffers.pop(u_id, None)
+    engine.last_valid_timestamps.pop(u_id, None)
 
     # 5 points spanning 120s with 30s gaps (all <= 300s limit)
     timestamps = [
@@ -733,6 +787,8 @@ def test_streaming_telemetry_gap_exceeding_300s_resets_buffer_and_prevents_evalu
     engine.window_histories.pop(u_id, None)
     engine.last_risk_outputs.pop(u_id, None)
     engine.user_segment_indices.pop(u_id, None)
+    engine.trajectory_history_buffers.pop(u_id, None)
+    engine.last_valid_timestamps.pop(u_id, None)
 
     # Point 1 at t=0s
     r1 = {
@@ -790,6 +846,8 @@ def test_streaming_telemetry_post_gap_window_does_not_inherit_cross_gap_movement
     engine.window_histories.pop(u_id, None)
     engine.last_risk_outputs.pop(u_id, None)
     engine.user_segment_indices.pop(u_id, None)
+    engine.trajectory_history_buffers.pop(u_id, None)
+    engine.last_valid_timestamps.pop(u_id, None)
 
     # Segment 0: Complete Window 0 (t=0s to t=120s)
     w0_times = [
@@ -865,11 +923,13 @@ def test_streaming_telemetry_post_gap_window_does_not_inherit_cross_gap_movement
     assert out_w1["metadata"]["window_index"] == 0
     assert out_w1["metadata"]["segment_id"] == f"{u_id}_stream_s1"
 
-    # Verify temporal span of Window 1 is exactly 120s within the new segment, NOT 840s across the gap
+    # Verify Window 1 spans [12:12:00, 12:13:30] inside Segment 1 (90.0s, boundary 12:14:00 not duplicated)
     t_start = pd.to_datetime(w1_features["start_time"])
     t_end = pd.to_datetime(w1_features["end_time"])
-    assert (t_end - t_start).total_seconds() == pytest.approx(120.0)
+    assert (t_end - t_start).total_seconds() == pytest.approx(90.0)
+    assert w1_features["point_count"] == 4
     assert t_start == pd.to_datetime("2026-10-11T12:12:00Z")
+    assert t_end == pd.to_datetime("2026-10-11T12:13:30Z")
 
     # Segment 1 continuing: Complete Window 2 (12:14:00Z to 12:16:00Z, no gap)
     w2_times = [

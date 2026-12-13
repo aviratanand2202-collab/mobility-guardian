@@ -18,22 +18,124 @@ import math
 import secrets
 from datetime import datetime, timezone, timedelta
 from typing import Optional, Dict, Any
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from uuid import uuid4
 
-from fastapi import APIRouter, HTTPException, Query
-from sqlalchemy import select, desc
+from fastapi import APIRouter, Body, Depends, Header, HTTPException, Query, Request
+from sqlalchemy import select, desc, update
 
-from app.db import async_session, CompanionSessionRow, RiskScoreHistoryRow, save_wearable_reading, WearableReadingRow
+from app.config import is_dev_simulation_enabled
+from app.db import (
+    async_session,
+    AlertRecordRow,
+    CompanionSessionRow,
+    RiskScoreHistoryRow,
+    save_wearable_reading,
+    WearableReadingRow,
+)
 from app.models import (
     AccompanimentStatus,
+    AlertRecord,
+    AlertStatus,
     CompanionConsentRequest,
     CompanionLocationUpdate,
     CompanionSessionCreate,
     CompanionSessionStatus,
     CompanionSessionSummary,
+    validate_safe_identifier,
 )
 from app.routers.consent import is_consented
+from app.services.auth_service import (
+    AuthenticatedActor,
+    authorize_patient_access,
+    enforce_https_request,
+    get_current_actor,
+    hash_opaque_token,
+)
+from app.services.telemetry_monitor import get_patient_op_lock
+from app.websocket.risk_stream import push_alert_update
+
+
+def _validate_path_id(value: str, field_name: str = "id") -> str:
+    try:
+        return validate_safe_identifier(value, field_name)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+
+
+class CompanionTokenPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    invite_token: Optional[str] = None
+    companion_token: Optional[str] = None
+
+
+class CompanionConsentPayload(CompanionConsentRequest):
+    invite_token: Optional[str] = None
+
+
+def _reject_token_query_params(request: Request) -> None:
+    """Reject companion/invite secrets transmitted via URL query parameters."""
+    for key in ("companion_token", "invite_token", "token"):
+        if key in request.query_params:
+            raise HTTPException(
+                status_code=400,
+                detail="Companion tokens must not be passed in URL query parameters; use request headers or body.",
+            )
+
+
+def _extract_companion_secret(
+    request: Request,
+    x_companion_token: Optional[str],
+    body_token: Optional[str],
+) -> str:
+    _reject_token_query_params(request)
+    raw = (x_companion_token or body_token or "").strip()
+    if not raw:
+        raise HTTPException(status_code=401, detail="Companion token required.")
+    return raw
+
+
+def _verify_companion_token(row: CompanionSessionRow, candidate: str) -> bool:
+    """Verify candidate token against stored SHA-256 hash using constant-time comparison."""
+    cand_hash = hash_opaque_token(candidate.strip())
+    stored_hash = getattr(row, "invite_token_hash", None)
+    if stored_hash:
+        return secrets.compare_digest(stored_hash, cand_hash)
+    if row.invite_token and not row.invite_token.startswith("hashed:"):
+        return secrets.compare_digest(hash_opaque_token(row.invite_token), cand_hash)
+    return False
+
+
+async def _find_session_by_invite_token(session, raw_token: str) -> Optional[CompanionSessionRow]:
+    """Lookup CompanionSessionRow by SHA-256 hash (with legacy fallback for unmigrated test fixtures)."""
+    tok_hash = hash_opaque_token(raw_token.strip())
+    row = (
+        await session.execute(
+            select(CompanionSessionRow).where(CompanionSessionRow.invite_token_hash == tok_hash)
+        )
+    ).scalar_one_or_none()
+    if row is not None:
+        return row
+    legacy = (
+        await session.execute(
+            select(CompanionSessionRow).where(CompanionSessionRow.invite_token == raw_token.strip())
+        )
+    ).scalar_one_or_none()
+    return legacy
+
+
+_FORBIDDEN_GPS_QUERY_PARAMS = frozenset({"patient_lat", "patient_lng", "lat", "lng"})
+
+
+def _reject_coordinate_query_params(request: Request) -> None:
+    """Reject raw GPS coordinate query parameters so coordinates never appear in URLs or access logs."""
+    leaked = [k for k in request.query_params.keys() if k in _FORBIDDEN_GPS_QUERY_PARAMS]
+    if leaked:
+        raise HTTPException(
+            status_code=422,
+            detail="Patient GPS coordinates must not be passed in URL query parameters.",
+        )
 from app.routers.risk_history import _extract_location
 from app.db import GroupSeparationStateRow
 from app.state_machines.group_separation import evaluate_group_separation, GroupSeparationConfig
@@ -57,16 +159,23 @@ def haversine_meters(lat1: float, lon1: float, lat2: float, lon2: float) -> floa
 
 
 @router.post("/sessions/create", response_model=CompanionSessionSummary)
-async def create_companion_session(payload: CompanionSessionCreate):
+async def create_companion_session(
+    payload: CompanionSessionCreate,
+    actor: AuthenticatedActor = Depends(get_current_actor),
+):
     """
     Caregiver starts a temporary companion session or associates an authorized family member.
     """
+    await authorize_patient_access(actor, payload.patient_id, action="manage_safety")
+
     # Enforce patient authorization/consent check
     if not await is_consented(payload.patient_id):
         raise HTTPException(
             status_code=403,
             detail="Consent not granted for this patient. Cannot invite companion without authorized patient consent.",
         )
+
+    effective_caregiver_id = payload.caregiver_id if actor.is_legacy_dev else actor.user_id
 
     now = datetime.now(timezone.utc)
     expires_at = now + timedelta(minutes=payload.validity_minutes)
@@ -104,7 +213,7 @@ async def create_companion_session(payload: CompanionSessionCreate):
             comp_hist_res = await session.execute(
                 select(RiskScoreHistoryRow)
                 .where(RiskScoreHistoryRow.user_id == companion_uid)
-                .order_by(desc(RiskScoreHistoryRow.timestamp))
+                .order_by(desc(RiskScoreHistoryRow.timestamp), desc(RiskScoreHistoryRow.id))
                 .limit(1)
             )
             comp_hist = comp_hist_res.scalar_one_or_none()
@@ -119,11 +228,13 @@ async def create_companion_session(payload: CompanionSessionCreate):
                         else comp_hist.timestamp.replace(tzinfo=timezone.utc)
                     )
 
+        invite_token_hash = hash_opaque_token(invite_token)
         row = CompanionSessionRow(
             session_id=session_id,
             patient_id=payload.patient_id,
-            caregiver_id=payload.caregiver_id,
-            invite_token=invite_token,
+            caregiver_id=effective_caregiver_id,
+            invite_token=f"hashed:{session_id}",
+            invite_token_hash=invite_token_hash,
             status=CompanionSessionStatus.ACTIVE.value if is_direct_family_link else CompanionSessionStatus.PENDING_INVITE.value,
             created_at=now,
             expires_at=expires_at,
@@ -146,7 +257,7 @@ async def create_companion_session(payload: CompanionSessionCreate):
         companion_user_id=row.companion_user_id,
         relationship=row.relationship,
         status=CompanionSessionStatus(row.status),
-        invite_token=row.invite_token,
+        invite_token=invite_token,
         created_at=row.created_at,
         expires_at=row.expires_at,
         consent_granted=row.consent_granted,
@@ -159,18 +270,25 @@ async def create_companion_session(payload: CompanionSessionCreate):
     )
 
 
-@router.get("/invite/{invite_token}")
-async def get_invite_details(invite_token: str):
+@router.post("/invite/inspect")
+async def get_invite_details(
+    request: Request,
+    payload: Optional[CompanionTokenPayload] = Body(default=None),
+    x_companion_token: Optional[str] = Header(default=None, alias="X-Companion-Token"),
+):
     """
     Companion views invitation details before granting explicit consent.
-    Ensures token is valid and not expired.
+    Token is supplied via `X-Companion-Token` header or JSON body (never URL path/query).
     """
+    enforce_https_request(request)
+    raw_token = _extract_companion_secret(
+        request,
+        x_companion_token,
+        (payload.invite_token or payload.companion_token) if payload else None,
+    )
     now = datetime.now(timezone.utc)
     async with async_session() as session:
-        result = await session.execute(
-            select(CompanionSessionRow).where(CompanionSessionRow.invite_token == invite_token)
-        )
-        row = result.scalar_one_or_none()
+        row = await _find_session_by_invite_token(session, raw_token)
 
         if row is None:
             raise HTTPException(status_code=404, detail="Invitation link is invalid or does not exist.")
@@ -187,6 +305,12 @@ async def get_invite_details(invite_token: str):
 
         if row.status in (CompanionSessionStatus.ENDED.value, CompanionSessionStatus.REVOKED.value):
             raise HTTPException(status_code=400, detail="This companion session has already concluded.")
+
+        if not await is_consented(row.patient_id):
+            raise HTTPException(
+                status_code=403,
+                detail="Consent not granted or revoked for this patient.",
+            )
 
         sep_alert_id = None
         state_res = await session.execute(
@@ -211,17 +335,21 @@ async def get_invite_details(invite_token: str):
         }
 
 
-@router.post("/invite/{invite_token}/consent")
-async def record_companion_consent(invite_token: str, payload: CompanionConsentRequest):
+@router.post("/invite/consent")
+async def record_companion_consent(
+    payload: CompanionConsentPayload,
+    request: Request,
+    x_companion_token: Optional[str] = Header(default=None, alias="X-Companion-Token"),
+):
     """
     Companion explicitly grants or declines consent to share their location.
+    Enforces single-use invitation consumption (prevents replay after activation).
     """
+    enforce_https_request(request)
+    raw_token = _extract_companion_secret(request, x_companion_token, payload.invite_token)
     now = datetime.now(timezone.utc)
     async with async_session() as session:
-        result = await session.execute(
-            select(CompanionSessionRow).where(CompanionSessionRow.invite_token == invite_token)
-        )
-        row = result.scalar_one_or_none()
+        row = await _find_session_by_invite_token(session, raw_token)
 
         if row is None:
             raise HTTPException(status_code=404, detail="Invitation link is invalid.")
@@ -237,6 +365,15 @@ async def record_companion_consent(invite_token: str, payload: CompanionConsentR
 
         if row.status in (CompanionSessionStatus.ENDED.value, CompanionSessionStatus.REVOKED.value):
             raise HTTPException(status_code=400, detail="This companion session has already concluded.")
+
+        if row.status != CompanionSessionStatus.PENDING_INVITE.value:
+            raise HTTPException(status_code=409, detail="This invitation has already been consumed.")
+
+        if not await is_consented(row.patient_id):
+            raise HTTPException(
+                status_code=403,
+                detail="Consent not granted or revoked for this patient.",
+            )
 
         if not payload.granted:
             row.status = CompanionSessionStatus.REVOKED.value
@@ -255,18 +392,25 @@ async def record_companion_consent(invite_token: str, payload: CompanionConsentR
         return {
             "status": "ACTIVE",
             "session_id": row.session_id,
-            "companion_token": row.invite_token,
+            "companion_token": raw_token,
             "companion_alias": row.companion_alias,
             "message": "Consent recorded. You are now sharing temporary location for this session.",
         }
 
 
 @router.post("/sessions/{session_id}/location")
-async def update_companion_location(session_id: str, payload: CompanionLocationUpdate):
+async def update_companion_location(
+    session_id: str,
+    payload: CompanionLocationUpdate,
+    request: Request,
+):
     """
     Consenting companion transmits actual, timestamped device location updates.
     Enforces authorization, consent, and session active status.
     """
+    enforce_https_request(request)
+    _reject_token_query_params(request)
+    session_id = _validate_path_id(session_id, "session_id")
     now = datetime.now(timezone.utc)
     async with async_session() as session:
         result = await session.execute(
@@ -277,9 +421,15 @@ async def update_companion_location(session_id: str, payload: CompanionLocationU
         if row is None:
             raise HTTPException(status_code=404, detail="Session not found.")
 
-        # Enforce token match
-        if row.invite_token != payload.companion_token:
+        # Enforce constant-time hash comparison
+        if not _verify_companion_token(row, payload.companion_token):
             raise HTTPException(status_code=401, detail="Unauthorized companion token.")
+
+        if not await is_consented(row.patient_id):
+            raise HTTPException(
+                status_code=403,
+                detail="Patient consent has not been granted or has been revoked.",
+            )
 
         # Enforce consent and active status
         if not row.consent_granted or row.status != CompanionSessionStatus.ACTIVE.value:
@@ -302,6 +452,19 @@ async def update_companion_location(session_id: str, payload: CompanionLocationU
         if ts.tzinfo is None:
             ts = ts.replace(tzinfo=timezone.utc)
 
+        if row.last_companion_timestamp is not None:
+            curr_ts = (
+                row.last_companion_timestamp
+                if row.last_companion_timestamp.tzinfo is not None
+                else row.last_companion_timestamp.replace(tzinfo=timezone.utc)
+            )
+            if ts < curr_ts or (payload.timestamp is not None and ts <= curr_ts):
+                return {
+                    "status": "ignored_stale",
+                    "session_id": row.session_id,
+                    "timestamp": curr_ts.isoformat(),
+                }
+
         row.last_companion_lat = payload.lat
         row.last_companion_lng = payload.lng
         row.last_companion_accuracy_m = payload.accuracy_m
@@ -316,13 +479,43 @@ async def update_companion_location(session_id: str, payload: CompanionLocationU
         }
 
 
-def get_patient_configured_safe_zone(patient_id: str) -> tuple[Any, dict[str, Any]]:
+async def get_patient_configured_safe_zone(patient_id: str) -> tuple[Any, dict[str, Any]]:
     """
-    Retrieve configured safe area boundary for a patient if one exists.
+    Retrieve authoritative configured safe area boundary for a patient.
+    Prefers caregiver-managed SQLite SafeZoneRow records; falls back to legacy
+    engine/profile safe areas only when no DB SafeZoneRow exists for the patient.
     Returns (safe_boundary_obj, safe_zone_info_dict).
-    If no safe zone is configured for this patient, returns (None, {"configured": False, ...}).
-    NEVER invents or falls back to hardcoded default coordinates.
     """
+    from app.services.safe_zone_service import (
+        boundary_to_companion_info,
+        resolve_db_safe_zones,
+    )
+
+    resolved = await resolve_db_safe_zones(patient_id)
+    if resolved.source == "DB_ACTIVE" and resolved.boundary is not None:
+        return resolved.boundary, boundary_to_companion_info(resolved.boundary)
+    if resolved.source == "DB_ERROR":
+        return None, {
+            "configured": False,
+            "read_error": True,
+            "name": None,
+            "description": f"Safe zone configuration unavailable for patient {patient_id} due to database read error.",
+        }
+    if resolved.source == "DB_INVALID":
+        return None, {
+            "configured": False,
+            "invalid_config": True,
+            "name": None,
+            "description": f"Configured safe zone for patient {patient_id} contains invalid geometry.",
+        }
+    if resolved.source in ("DB_DISABLED", "DB_REMOVED"):
+        return None, {
+            "configured": False,
+            "name": None,
+            "description": f"No active safe zone configured for patient {patient_id}",
+        }
+
+    # source == "NONE": legacy fallback for explicit engine overrides / JSON profile-only patients
     try:
         from app.services.inference_service import get_inference_engine
         engine = get_inference_engine()
@@ -332,32 +525,11 @@ def get_patient_configured_safe_zone(patient_id: str) -> tuple[Any, dict[str, An
             boundary = engine.get_user_safe_area(patient_id)
 
         if boundary and getattr(boundary, "zones", None):
-            zone = boundary.zones[0]
-            from ml.src.geofence import CircularSafeArea, PolygonSafeArea
-            if isinstance(zone, CircularSafeArea):
-                info = {
-                    "configured": True,
-                    "name": zone.name,
-                    "type": "circle",
-                    "center": [zone.center_latitude, zone.center_longitude],
-                    "radius_m": zone.radius_m,
-                }
-            elif isinstance(zone, PolygonSafeArea):
-                info = {
-                    "configured": True,
-                    "name": zone.name,
-                    "type": "polygon",
-                    "vertices": [[lat, lon] for lat, lon in zone.vertices],
-                }
-            else:
-                info = {
-                    "configured": True,
-                    "name": getattr(zone, "name", "Configured Safe Zone"),
-                    "type": "custom",
-                }
-            return boundary, info
-    except Exception:
-        pass
+            return boundary, boundary_to_companion_info(boundary)
+    except Exception as exc:
+        logger.warning(
+            f"Legacy safe-zone fallback failed for patient '{patient_id}': {exc}"
+        )
 
     return None, {
         "configured": False,
@@ -369,9 +541,9 @@ def get_patient_configured_safe_zone(patient_id: str) -> tuple[Any, dict[str, An
 @router.get("/sessions/active/{patient_id}")
 async def get_active_companion_session(
     patient_id: str,
-    patient_lat: Optional[float] = Query(None, description="Current patient latitude"),
-    patient_lng: Optional[float] = Query(None, description="Current patient longitude"),
+    request: Request,
     threshold_meters: float = Query(50.0, description="Cohesion distance threshold in meters"),
+    actor: AuthenticatedActor = Depends(get_current_actor),
 ):
     """
     Retrieve current active or pending companion session for the selected patient.
@@ -379,7 +551,14 @@ async def get_active_companion_session(
     - 'With Companion': Both fresh, distance <= threshold
     - 'Separated': Both fresh, distance > threshold
     - 'Accompaniment Unverified': Missing, stale (>60s), or unavailable
+    Patient location is resolved server-side from persisted, consent-checked telemetry.
     """
+    _reject_coordinate_query_params(request)
+    patient_id = _validate_path_id(patient_id, "patient_id")
+    await authorize_patient_access(actor, patient_id, action="read_patient_data")
+    if not await is_consented(patient_id):
+        return {"active_session": None}
+
     now = datetime.now(timezone.utc)
     async with async_session() as session:
         result = await session.execute(
@@ -413,7 +592,7 @@ async def get_active_companion_session(
             comp_hist_res = await session.execute(
                 select(RiskScoreHistoryRow)
                 .where(RiskScoreHistoryRow.user_id == row.companion_user_id)
-                .order_by(desc(RiskScoreHistoryRow.timestamp))
+                .order_by(desc(RiskScoreHistoryRow.timestamp), desc(RiskScoreHistoryRow.id))
                 .limit(1)
             )
             comp_hist = comp_hist_res.scalar_one_or_none()
@@ -435,20 +614,29 @@ async def get_active_companion_session(
                         row.last_companion_lng = loc.lng
                         row.last_companion_timestamp = hist_ts
 
-        # If patient coordinates were not passed in query, pull patient's latest persisted location
-        if patient_lat is None or patient_lng is None:
-            pat_hist_res = await session.execute(
-                select(RiskScoreHistoryRow)
-                .where(RiskScoreHistoryRow.user_id == patient_id)
-                .order_by(desc(RiskScoreHistoryRow.timestamp))
-                .limit(1)
-            )
-            pat_hist = pat_hist_res.scalar_one_or_none()
-            if pat_hist:
-                p_loc = _extract_location(pat_hist.raw_output_json)
-                if p_loc and p_loc.lat is not None and p_loc.lng is not None:
-                    patient_lat = p_loc.lat
-                    patient_lng = p_loc.lng
+        # Resolve patient's latest persisted, consent-checked location server-side (never from URL query params)
+        patient_lat: Optional[float] = None
+        patient_lng: Optional[float] = None
+        pat_hist_res = await session.execute(
+            select(RiskScoreHistoryRow)
+            .where(RiskScoreHistoryRow.user_id == patient_id)
+            .order_by(desc(RiskScoreHistoryRow.timestamp), desc(RiskScoreHistoryRow.id))
+            .limit(1)
+        )
+        pat_hist = pat_hist_res.scalar_one_or_none()
+        if pat_hist:
+            p_loc = _extract_location(pat_hist.raw_output_json)
+            if (
+                p_loc
+                and p_loc.lat is not None
+                and p_loc.lng is not None
+                and math.isfinite(p_loc.lat)
+                and math.isfinite(p_loc.lng)
+                and -90.0 <= p_loc.lat <= 90.0
+                and -180.0 <= p_loc.lng <= 180.0
+            ):
+                patient_lat = p_loc.lat
+                patient_lng = p_loc.lng
 
         # Evaluate accompaniment status
         accompaniment_status = AccompanimentStatus.ACCOMPANIMENT_UNVERIFIED
@@ -457,7 +645,7 @@ async def get_active_companion_session(
         safe_zone_departure_accompanied = False
 
         # Retrieve actual configured safe zone for patient (NO hardcoded San Francisco coordinates)
-        safe_boundary, safe_zone_info = get_patient_configured_safe_zone(row.patient_id)
+        safe_boundary, safe_zone_info = await get_patient_configured_safe_zone(row.patient_id)
 
         if row.status == CompanionSessionStatus.ACTIVE.value and row.last_companion_lat is not None and row.last_companion_lng is not None:
             comp_ts = row.last_companion_timestamp
@@ -522,19 +710,19 @@ async def get_active_companion_session(
             "active_session": {
                 "session_id": row.session_id,
                 "patient_id": row.patient_id,
-                "companion_user_id": row.companion_user_id,
+                "companion_user_id": row.companion_user_id if row.relationship == "family" else None,
                 "relationship": row.relationship,
                 "status": row.status,
-                "invite_token": row.invite_token,
-                "created_at": row.created_at.isoformat(),
+                "invite_token": None,
+                "created_at": (row.created_at.replace(tzinfo=timezone.utc) if row.created_at.tzinfo is None else row.created_at.astimezone(timezone.utc)).isoformat(),
                 "expires_at": expires_at.isoformat(),
                 "consent_granted": row.consent_granted,
-                "consent_granted_at": row.consent_granted_at.isoformat() if row.consent_granted_at else None,
+                "consent_granted_at": (row.consent_granted_at.replace(tzinfo=timezone.utc) if row.consent_granted_at.tzinfo is None else row.consent_granted_at.astimezone(timezone.utc)).isoformat() if row.consent_granted_at else None,
                 "companion_alias": row.companion_alias,
                 "last_companion_lat": row.last_companion_lat,
                 "last_companion_lng": row.last_companion_lng,
                 "last_companion_accuracy_m": row.last_companion_accuracy_m,
-                "last_companion_timestamp": row.last_companion_timestamp.isoformat() if row.last_companion_timestamp else None,
+                "last_companion_timestamp": (row.last_companion_timestamp.replace(tzinfo=timezone.utc) if row.last_companion_timestamp.tzinfo is None else row.last_companion_timestamp.astimezone(timezone.utc)).isoformat() if row.last_companion_timestamp else None,
                 "accompaniment_status": accompaniment_status.value,
                 "display_status": "Together" if accompaniment_status == AccompanimentStatus.WITH_COMPANION else ("Location Unavailable" if accompaniment_status == AccompanimentStatus.ACCOMPANIMENT_UNVERIFIED else accompaniment_status.value),
                 "separation_distance_m": separation_distance_m,
@@ -546,11 +734,60 @@ async def get_active_companion_session(
         }
 
 
+async def _resolve_companion_separation_alerts(
+    session,
+    patient_id: str,
+    resolved_at: datetime,
+) -> list[dict]:
+    """Auto-resolve active PENDING group_separation alerts and reset separation state."""
+    pending_alerts = (
+        await session.execute(
+            select(AlertRecordRow).where(
+                AlertRecordRow.user_id == patient_id,
+                AlertRecordRow.zone_id == "group_separation",
+                AlertRecordRow.status == AlertStatus.PENDING.value,
+            )
+        )
+    ).scalars().all()
+    ws_payloads: list[dict] = []
+    for alert_row in pending_alerts:
+        alert_row.status = AlertStatus.AUTO_RESOLVED.value
+        alert_row.timestamp = resolved_at
+        ws_payloads.append(
+            AlertRecord(
+                alert_id=alert_row.alert_id,
+                user_id=alert_row.user_id,
+                grid_cell_id=alert_row.grid_cell_id,
+                timestamp=resolved_at,
+                alert_tier=alert_row.alert_tier,
+                status=AlertStatus.AUTO_RESOLVED,
+                zone_id=alert_row.zone_id,
+            ).model_dump(mode="json")
+        )
+    await session.execute(
+        update(GroupSeparationStateRow)
+        .where(GroupSeparationStateRow.patient_id == patient_id)
+        .values(
+            session_id=None,
+            status="ACCOMPANIMENT_UNVERIFIED",
+            consecutive_separated=0,
+            consecutive_united=0,
+            active_alert_id=None,
+            updated_at=resolved_at,
+        )
+    )
+    return ws_payloads
+
+
 @router.post("/sessions/{session_id}/end")
-async def end_companion_session(session_id: str):
+async def end_companion_session(
+    session_id: str,
+    actor: AuthenticatedActor = Depends(get_current_actor),
+):
     """
     Caregiver concludes the companion session.
     """
+    session_id = _validate_path_id(session_id, "session_id")
     async with async_session() as session:
         result = await session.execute(
             select(CompanionSessionRow).where(CompanionSessionRow.session_id == session_id)
@@ -560,17 +797,48 @@ async def end_companion_session(session_id: str):
         if row is None:
             raise HTTPException(status_code=404, detail="Session not found.")
 
-        row.status = CompanionSessionStatus.ENDED.value
-        await session.commit()
+        patient_id = row.patient_id
+    await authorize_patient_access(actor, patient_id, action="manage_safety")
 
-        return {"status": "ended", "session_id": row.session_id}
+    ws_payloads: list[dict] = []
+    async with get_patient_op_lock(patient_id):
+        async with async_session() as session:
+            row = (
+                await session.execute(
+                    select(CompanionSessionRow).where(CompanionSessionRow.session_id == session_id)
+                )
+            ).scalar_one_or_none()
+            if row is None:
+                raise HTTPException(status_code=404, detail="Session not found.")
+            now = datetime.now(timezone.utc)
+            row.status = CompanionSessionStatus.ENDED.value
+            ws_payloads = await _resolve_companion_separation_alerts(session, patient_id, now)
+            await session.commit()
+
+    for payload in ws_payloads:
+        await push_alert_update(patient_id, payload)
+
+    return {"status": "ended", "session_id": session_id}
 
 
 @router.post("/sessions/{session_id}/stop-sharing")
-async def companion_stop_sharing(session_id: str, companion_token: str = Query(...)):
+async def companion_stop_sharing(
+    session_id: str,
+    request: Request,
+    payload: Optional[CompanionTokenPayload] = Body(default=None),
+    x_companion_token: Optional[str] = Header(default=None, alias="X-Companion-Token"),
+):
     """
     Companion exercises their right to stop sharing location and leave the session at any time.
+    Token must be supplied via `X-Companion-Token` header or JSON body (never URL query params).
     """
+    enforce_https_request(request)
+    companion_token = _extract_companion_secret(
+        request,
+        x_companion_token,
+        (payload.companion_token or payload.invite_token) if payload else None,
+    )
+    session_id = _validate_path_id(session_id, "session_id")
     async with async_session() as session:
         result = await session.execute(
             select(CompanionSessionRow).where(CompanionSessionRow.session_id == session_id)
@@ -580,37 +848,76 @@ async def companion_stop_sharing(session_id: str, companion_token: str = Query(.
         if row is None:
             raise HTTPException(status_code=404, detail="Session not found.")
 
-        if row.invite_token != companion_token:
+        if not _verify_companion_token(row, companion_token):
             raise HTTPException(status_code=401, detail="Unauthorized token.")
 
-        row.status = CompanionSessionStatus.REVOKED.value
-        row.consent_granted = False
-        await session.commit()
+        patient_id = row.patient_id
 
-        return {"status": "revoked", "session_id": row.session_id, "message": "Location sharing stopped."}
+    ws_payloads: list[dict] = []
+    async with get_patient_op_lock(patient_id):
+        async with async_session() as session:
+            row = (
+                await session.execute(
+                    select(CompanionSessionRow).where(CompanionSessionRow.session_id == session_id)
+                )
+            ).scalar_one_or_none()
+            if row is None:
+                raise HTTPException(status_code=404, detail="Session not found.")
+            if not _verify_companion_token(row, companion_token):
+                raise HTTPException(status_code=401, detail="Unauthorized token.")
+            now = datetime.now(timezone.utc)
+            row.status = CompanionSessionStatus.REVOKED.value
+            row.consent_granted = False
+            ws_payloads = await _resolve_companion_separation_alerts(session, patient_id, now)
+            await session.commit()
+
+    for payload in ws_payloads:
+        await push_alert_update(patient_id, payload)
+
+    return {"status": "revoked", "session_id": session_id, "message": "Location sharing stopped."}
+
+
+class GroupSeparationEvaluateRequest(BaseModel):
+    """JSON body payload for triggering group separation evaluation without URL coordinates."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    patient_id: str
+    patient_lat: float = Field(..., ge=-90.0, le=90.0)
+    patient_lng: float = Field(..., ge=-180.0, le=180.0)
+    patient_accuracy_m: float = Field(5.0, ge=0.0, le=10000.0)
+    separation_distance_m: float = Field(50.0, gt=0.0, le=10000.0)
+    persistence_readings: int = Field(2, ge=1, le=100)
+
+    @field_validator("patient_lat", "patient_lng", "patient_accuracy_m", "separation_distance_m")
+    @classmethod
+    def _validate_finite_floats(cls, v: float) -> float:
+        if not math.isfinite(v):
+            raise ValueError("Numeric coordinate and threshold values must be finite.")
+        return v
 
 
 @router.post("/group-separation/evaluate")
 async def trigger_group_separation_evaluation(
-    patient_id: str = Query(..., description="Patient ID to evaluate"),
-    patient_lat: float = Query(..., description="Current patient latitude"),
-    patient_lng: float = Query(..., description="Current patient longitude"),
-    patient_accuracy_m: float = Query(5.0, description="Patient GPS horizontal accuracy in meters"),
-    separation_distance_m: float = Query(50.0, description="Cohesion distance threshold"),
-    persistence_readings: int = Query(2, description="Consecutive readings to confirm separation"),
+    payload: GroupSeparationEvaluateRequest,
+    request: Request,
+    actor: AuthenticatedActor = Depends(get_current_actor),
 ):
     """
     Explicitly trigger group separation evaluation and manage persistent alert lifecycle.
     """
+    _reject_coordinate_query_params(request)
+    patient_id = _validate_path_id(payload.patient_id, "patient_id")
+    await authorize_patient_access(actor, patient_id, action="manage_safety")
     cfg = GroupSeparationConfig(
-        separation_distance_m=separation_distance_m,
-        persistence_readings=persistence_readings,
+        separation_distance_m=payload.separation_distance_m,
+        persistence_readings=payload.persistence_readings,
     )
     result = await evaluate_group_separation(
         patient_id=patient_id,
-        patient_lat=patient_lat,
-        patient_lng=patient_lng,
-        patient_accuracy_m=patient_accuracy_m,
+        patient_lat=payload.patient_lat,
+        patient_lng=payload.patient_lng,
+        patient_accuracy_m=payload.patient_accuracy_m,
         patient_timestamp=datetime.now(timezone.utc),
         config=cfg,
     )
@@ -629,19 +936,24 @@ class CompanionSimulationStepRequest(BaseModel):
 
 
 @router.post("/simulation/step")
-async def simulate_companion_walking_step(payload: CompanionSimulationStepRequest):
+async def simulate_companion_walking_step(
+    payload: CompanionSimulationStepRequest,
+    actor: AuthenticatedActor = Depends(get_current_actor),
+):
     """
     Development-only endpoint to simulate an authorized companion walking alongside a patient.
-    Generates independent companion coordinates, timestamps, and telemetry.
-    Supports 3 scenarios: WALKING_TOGETHER, SEPARATING, REJOINING.
-    Enforces authorization/consent and active companion session.
-    Never reuses patient coordinates for companion.
-    Evaluates group separation and wearable physiological corroboration.
+    Disabled in production environments (`is_dev_simulation_enabled() == False`).
     """
+    if not is_dev_simulation_enabled():
+        raise HTTPException(
+            status_code=403,
+            detail="Development simulation endpoints are disabled in production.",
+        )
+
     now = datetime.now(timezone.utc)
-    patient_id = payload.patient_id.strip()
-    if not patient_id:
-        raise HTTPException(status_code=400, detail="Patient ID is required.")
+    patient_id = _validate_path_id(payload.patient_id, "patient_id")
+    if not actor.is_legacy_dev and actor.role != "technical":
+        await authorize_patient_access(actor, patient_id, action="manage_safety")
 
     # 1. Enforce patient authorization / consent
     if not await is_consented(patient_id):
@@ -671,11 +983,13 @@ async def simulate_companion_walking_step(payload: CompanionSimulationStepReques
         if comp_session is None:
             # Create a development companion session
             session_id = uuid4().hex
+            sim_raw = f"sim_tok_{secrets.token_urlsafe(12)}"
             comp_session = CompanionSessionRow(
                 session_id=session_id,
                 patient_id=patient_id,
                 caregiver_id="caregiver_primary",
-                invite_token=f"sim_tok_{uuid4().hex[:8]}",
+                invite_token=f"hashed:{session_id}",
+                invite_token_hash=hash_opaque_token(sim_raw),
                 status=CompanionSessionStatus.ACTIVE.value,
                 created_at=now,
                 expires_at=now + timedelta(hours=24),

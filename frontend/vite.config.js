@@ -7,16 +7,15 @@ export default defineConfig({
   server: {
     port: 5173,
     proxy: {
-      // NOTE: Dev-only proxy!
-      // This proxy forwards /api and /ws to http://localhost:8000 during local Vite development.
-      // Real CORS middleware will be needed on the backend before any production build
-      // or demo from another machine (e.g. app.add_middleware(CORSMiddleware, ...)).
+      // Dev-only proxy forwarding /api and /ws to http://localhost:8000 during Vite dev.
+      // Production builds serve dist/ behind an HTTPS/WSS reverse proxy (same origin)
+      // or explicit CORS_ALLOWED_ORIGINS + WS_ALLOWED_ORIGINS configured on FastAPI.
       '/api': {
-        target: 'http://localhost:8000',
+        target: 'http://127.0.0.1:8000',
         changeOrigin: true,
       },
       '/ws': {
-        target: 'ws://localhost:8000',
+        target: 'ws://127.0.0.1:8000',
         ws: true,
       },
     },

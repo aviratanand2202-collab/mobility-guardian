@@ -200,6 +200,7 @@ def train_and_serialize_improved_models(
         "n_features": len(feature_cols),
         "target_features": list(cfg.target_features),
         "horizons_sec": list(cfg.horizons_sec),
+        "threshold_space": "calibrated",
         "hyperparameters": {
             "learning_rate": cfg.improved_xgb_learning_rate,
             "max_depth": cfg.improved_xgb_max_depth,
@@ -262,13 +263,15 @@ def train_and_serialize_improved_models(
             verbose_eval=False,
         )
 
+        best_iteration = int(bst.best_iteration)
+
         model_file = f"xgb_horizon_{h}s.json"
         model_save_path = os.path.join(output_dir, model_file)
         bst.save_model(model_save_path)
         logger.info(f"Saved native booster model to: {model_save_path}")
 
         # Validation probability prediction & calibration
-        val_raw_probs = bst.predict(dval)
+        val_raw_probs = bst.predict(dval, iteration_range=(0, best_iteration + 1))
 
         # Fit Platt Calibrator (LogisticRegression) on validation raw probabilities
         calibrator = LogisticRegression()
@@ -287,7 +290,7 @@ def train_and_serialize_improved_models(
                 best_xgb_thresh = float(cand_t)
 
         # Final unbiased evaluation on test split
-        te_raw_probs = bst.predict(dtest)
+        te_raw_probs = bst.predict(dtest, iteration_range=(0, best_iteration + 1))
         te_cal_probs = calibrator.predict_proba(te_raw_probs.reshape(-1, 1))[:, 1]
         te_preds = (te_cal_probs >= best_xgb_thresh).astype(int)
 
@@ -313,7 +316,8 @@ def train_and_serialize_improved_models(
             "horizon_sec": h,
             "model_file": model_file,
             "optimal_threshold": best_xgb_thresh,
-            "best_iteration": int(bst.best_iteration),
+            "threshold_space": "calibrated",
+            "best_iteration": best_iteration,
             "calibrator": {
                 "coef": cal_coef,
                 "intercept": cal_intercept,

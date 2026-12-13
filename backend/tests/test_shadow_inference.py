@@ -720,3 +720,685 @@ def test_get_inference_engine_lazy_import_raises_on_missing_dep():
     with patch.dict(sys.modules, {"ml.src.inference": None}):
         with pytest.raises((ImportError, ModuleNotFoundError)):
             get_inference_engine()
+
+
+def test_shadow_inference_distinguishes_fresh_accumulating_carried_forward_and_gap():
+    """Batch 4B: Backend shadow inference must never label CARRIED_FORWARD ticks as WINDOW_EVALUATED,
+    and must cleanly preserve source window identity and evaluation_timestamp vs packet timestamp."""
+    from ml.src.decision import EvaluationStatus
+
+    async def _test():
+        u_id = "user_b4b_shadow"
+        t0 = datetime(2026, 10, 11, 14, 0, 0, tzinfo=timezone.utc)
+        # Window 0: 0, 30, 60, 90; close W0 at 120; accumulate W1 at 150, 180; close W1 at 240; gap at 600
+        offsets = [0, 30, 60, 90, 120, 150, 180, 240, 600]
+        readings = [
+            _make_telemetry(
+                user_id=u_id,
+                dt=t0 + timedelta(seconds=sec),
+                lat=39.9800 + i * 0.0005,
+                lng=116.3100 + i * 0.0005,
+                speed_mps=1.4,
+            )
+            for i, sec in enumerate(offsets)
+        ]
+
+        with patch("app.services.inference_service.is_ml_inference_enabled", return_value=True):
+            outs = [await evaluate_shadow_inference(r) for r in readings]
+
+        # 0..3: Initial accumulating packets (no prior evaluation)
+        for acc in outs[:4]:
+            assert acc["evidence_status"] == EvaluationStatus.INSUFFICIENT_EVIDENCE.value
+            assert acc["evaluation_status"] == EvaluationStatus.ACCUMULATING_WINDOW.value
+            assert acc["is_fresh_evaluation"] is False
+            assert acc["is_carried_forward"] is False
+            assert acc["calibrated_probability"] is None
+            assert acc["ml_risk_score"] is None
+            assert acc["evaluation_timestamp"] is None
+            assert acc["window_id"] is None
+
+        # 4: Closes W0 -> fresh WINDOW_EVALUATED
+        w0 = outs[4]
+        assert w0["evidence_status"] == EvaluationStatus.WINDOW_EVALUATED.value
+        assert w0["evaluation_status"] == EvaluationStatus.WINDOW_EVALUATED.value
+        assert w0["is_fresh_evaluation"] is True
+        assert w0["is_carried_forward"] is False
+        assert w0["source_window_id"] == f"{u_id}_w_0"
+        assert w0["evaluation_timestamp"] is not None
+
+        # 5..6: Intermediate W1 packets -> CARRIED_FORWARD (must NOT be WINDOW_EVALUATED)
+        for idx in (5, 6):
+            cf = outs[idx]
+            assert cf["evidence_status"] == EvaluationStatus.CARRIED_FORWARD.value
+            assert cf["evidence_status"] != EvaluationStatus.WINDOW_EVALUATED.value
+            assert cf["evaluation_status"] == EvaluationStatus.CARRIED_FORWARD.value
+            assert cf["is_fresh_evaluation"] is False
+            assert cf["is_carried_forward"] is True
+            assert cf["source_window_id"] == w0["source_window_id"]
+            assert cf["window_id"] == w0["window_id"]
+            assert cf["source_segment_id"] is not None
+            assert cf["source_segment_id"] == w0["source_segment_id"]
+            assert cf["source_window_index"] == 0
+            assert cf["source_window_index"] == w0["source_window_index"]
+            assert cf["evaluation_timestamp"] == w0["evaluation_timestamp"]
+            assert cf["current_telemetry_timestamp"] == readings[idx].timestamp.isoformat()
+            assert cf["current_telemetry_timestamp"] != cf["evaluation_timestamp"]
+            assert cf["active_window_progress"]["window_index"] == 1
+            assert cf["calibrated_probability"] == pytest.approx(w0["calibrated_probability"])
+            assert cf["raw_probability"] == pytest.approx(w0["raw_probability"])
+            assert cf["ml_risk_score"] == pytest.approx(w0["ml_risk_score"])
+            assert cf["ml_risk_tier"] == w0["ml_risk_tier"]
+
+        # 7: Closes W1 -> fresh WINDOW_EVALUATED with distinct window ID & evaluation_timestamp
+        w1 = outs[7]
+        assert w1["evidence_status"] == EvaluationStatus.WINDOW_EVALUATED.value
+        assert w1["is_fresh_evaluation"] is True
+        assert w1["is_carried_forward"] is False
+        assert w1["source_window_id"] == f"{u_id}_w_1"
+        assert w1["evaluation_timestamp"] != w0["evaluation_timestamp"]
+
+        # 8: Segment gap > 300s -> ACCUMULATING_WINDOW / INSUFFICIENT_EVIDENCE (not CARRIED_FORWARD)
+        gap = outs[8]
+        assert gap["evidence_status"] == EvaluationStatus.INSUFFICIENT_EVIDENCE.value
+        assert gap["evaluation_status"] == EvaluationStatus.ACCUMULATING_WINDOW.value
+        assert gap["is_fresh_evaluation"] is False
+        assert gap["is_carried_forward"] is False
+        assert gap["calibrated_probability"] is None
+        assert gap["ml_risk_score"] is None
+
+        # 9: DEGRADED_SIGNAL -> DEGRADED_SIGNAL_FALLBACK with both flags False and no fabricated ML prob
+        deg_payload = TelemetryPayload(
+            user_id=u_id,
+            timestamp=t0 + timedelta(seconds=610),
+            location=Location(lat=39.985, lng=116.315, altitude_m=45.0),
+            sensor_metrics=SensorMetrics(
+                horizontal_accuracy_m=15.0,
+                speed_mps=0.5,
+                heading_deg=0.0,
+                activity_type="WALKING",
+                battery_pct=85,
+            ),
+            signal_status=SignalStatus(state=SignalState.DEGRADED_SIGNAL),
+        )
+        with patch("app.services.inference_service.is_ml_inference_enabled", return_value=True):
+            deg_eval = await evaluate_shadow_inference(deg_payload)
+        assert deg_eval["evaluation_status"] == EvaluationStatus.DEGRADED_SIGNAL_FALLBACK.value
+        assert deg_eval["evidence_status"] == EvaluationStatus.DEGRADED_SIGNAL_FALLBACK.value
+        assert deg_eval["is_fresh_evaluation"] is False
+        assert deg_eval["is_carried_forward"] is False
+        assert deg_eval["calibrated_probability"] is None
+        assert deg_eval["ml_risk_score"] is None
+
+    asyncio.run(_test())
+
+
+def test_shadow_inference_error_and_explicit_carry_forward_status_precedence():
+    """Verify actual errors expose ERROR with both freshness flags False, and explicit CARRIED_FORWARD
+    flags cannot be overridden by a non-null calibrated_probability."""
+    from ml.src.decision import EvaluationStatus
+
+    async def _test():
+        payload = _make_telemetry(user_id="user_b4b_prec")
+        with patch("app.services.inference_service.is_ml_inference_enabled", return_value=True):
+            with patch.object(
+                get_inference_engine(),
+                "predict_telemetry_reading",
+                return_value={
+                    "evaluation_status": EvaluationStatus.CARRIED_FORWARD.value,
+                    "is_fresh_evaluation": False,
+                    "is_carried_forward": True,
+                    "evaluation_timestamp": "2026-10-11T11:58:00+00:00",
+                    "source_window_id": "u_w_prev",
+                    "risk_score": 92.0,
+                    "risk_tier": "CRITICAL",
+                    "trigger_state": {"calibrated_probability": 0.92, "raw_probability": 0.90},
+                    "metadata": {"window_id": "u_w_prev", "end_time": "2026-10-11T11:58:00+00:00"},
+                },
+            ):
+                cf_eval = await evaluate_shadow_inference(payload)
+            assert cf_eval["evaluation_status"] == EvaluationStatus.CARRIED_FORWARD.value
+            assert cf_eval["evidence_status"] == EvaluationStatus.CARRIED_FORWARD.value
+            assert cf_eval["is_fresh_evaluation"] is False
+            assert cf_eval["is_carried_forward"] is True
+
+            with patch.object(
+                get_inference_engine(),
+                "predict_telemetry_reading",
+                side_effect=RuntimeError("boom"),
+            ):
+                err_eval = await evaluate_shadow_inference(payload)
+            assert err_eval["engine_status"] == "FAILED"
+            assert err_eval["evaluation_status"] == EvaluationStatus.ERROR.value
+            assert err_eval["evidence_status"] == EvaluationStatus.ERROR.value
+            assert err_eval["is_fresh_evaluation"] is False
+            assert err_eval["is_carried_forward"] is False
+            assert err_eval["calibrated_probability"] is None
+            assert err_eval["ml_risk_score"] is None
+
+    asyncio.run(_test())
+
+
+def test_shadow_inference_closing_packet_preserves_distinct_current_and_evaluation_timestamps():
+    """Closing telemetry packet timestamp must remain separate from the completed window's evaluation_timestamp."""
+    from ml.src.decision import EvaluationStatus
+
+    async def _test():
+        incoming_ts = datetime(2026, 10, 11, 14, 2, 0, tzinfo=timezone.utc)
+        window_end_iso = "2026-10-11T14:01:30+00:00"
+        payload = _make_telemetry(user_id="user_b4c_ts", dt=incoming_ts)
+
+        with patch("app.services.inference_service.is_ml_inference_enabled", return_value=True):
+            with patch.object(
+                get_inference_engine(),
+                "predict_telemetry_reading",
+                return_value={
+                    "timestamp": window_end_iso,
+                    "evaluation_status": EvaluationStatus.WINDOW_EVALUATED.value,
+                    "is_fresh_evaluation": True,
+                    "is_carried_forward": False,
+                    "evaluation_timestamp": window_end_iso,
+                    "source_window_id": "user_b4c_ts_w_0",
+                    "risk_score": 45.0,
+                    "risk_tier": "MODERATE",
+                    "trigger_state": {
+                        "status": EvaluationStatus.WINDOW_EVALUATED.value,
+                        "calibrated_probability": 0.45,
+                        "raw_probability": 0.44,
+                    },
+                    "metadata": {
+                        "window_id": "user_b4c_ts_w_0",
+                        "start_time": "2026-10-11T14:00:00+00:00",
+                        "end_time": window_end_iso,
+                    },
+                },
+            ):
+                res = await evaluate_shadow_inference(payload)
+
+        assert res["evaluation_status"] == EvaluationStatus.WINDOW_EVALUATED.value
+        assert res["is_fresh_evaluation"] is True
+        assert res["evaluation_timestamp"] == window_end_iso
+        assert res["current_telemetry_timestamp"] == payload.timestamp.isoformat()
+        assert res["current_telemetry_timestamp"] != res["evaluation_timestamp"]
+
+    asyncio.run(_test())
+
+
+@pytest.mark.parametrize(
+    "bad_prob",
+    [True, False, float("nan"), float("inf"), float("-inf"), -0.01, 1.01, "not_a_num"],
+)
+@pytest.mark.parametrize("mode", ["modern_fresh", "modern_cf", "legacy_fresh", "legacy_cf"])
+def test_shadow_inference_rejects_invalid_probabilities_before_classification(bad_prob, mode):
+    """Non-finite, boolean, non-numeric, or out-of-[0,1] calibrated_probability must become INSUFFICIENT_EVIDENCE
+    and must not expose stale evaluation timestamp or provenance."""
+    from ml.src.decision import EvaluationStatus
+
+    async def _test():
+        payload = _make_telemetry(user_id="user_b4c_prob_bad")
+        if mode == "modern_fresh":
+            stub = {
+                "evaluation_status": EvaluationStatus.WINDOW_EVALUATED.value,
+                "is_fresh_evaluation": True,
+                "is_carried_forward": False,
+                "evaluation_timestamp": "2026-10-11T12:00:00+00:00",
+                "source_window_id": "u_w_0",
+                "source_segment_id": "u_s_0",
+                "source_window_index": 0,
+                "risk_score": 77.0,
+                "risk_tier": "HIGH",
+                "trigger_state": {"calibrated_probability": bad_prob, "raw_probability": 0.7},
+                "metadata": {"window_id": "u_w_0", "segment_id": "u_s_0", "window_index": 0, "end_time": "2026-10-11T12:00:00+00:00"},
+            }
+        elif mode == "modern_cf":
+            stub = {
+                "evaluation_status": EvaluationStatus.CARRIED_FORWARD.value,
+                "is_fresh_evaluation": False,
+                "is_carried_forward": True,
+                "evaluation_timestamp": "2026-10-11T12:00:00+00:00",
+                "source_window_id": "u_w_0",
+                "source_segment_id": "u_s_0",
+                "source_window_index": 0,
+                "risk_score": 77.0,
+                "risk_tier": "HIGH",
+                "trigger_state": {"calibrated_probability": bad_prob, "raw_probability": 0.7},
+                "metadata": {"window_id": "u_w_0", "segment_id": "u_s_0", "window_index": 0, "end_time": "2026-10-11T12:00:00+00:00"},
+            }
+        elif mode == "legacy_fresh":
+            stub = {
+                "risk_score": 77.0,
+                "risk_tier": "HIGH",
+                "trigger_state": {"status": "EVALUATED", "calibrated_probability": bad_prob, "raw_probability": 0.7},
+                "metadata": {"window_id": "u_w_0", "segment_id": "u_s_0", "window_index": 0, "end_time": "2026-10-11T12:00:00+00:00"},
+            }
+        else:
+            stub = {
+                "risk_score": 77.0,
+                "risk_tier": "HIGH",
+                "trigger_state": {"status": EvaluationStatus.CARRIED_FORWARD.value, "calibrated_probability": bad_prob, "raw_probability": 0.7},
+                "metadata": {"window_id": "u_w_0", "segment_id": "u_s_0", "window_index": 0, "end_time": "2026-10-11T12:00:00+00:00"},
+            }
+
+        with patch("app.services.inference_service.is_ml_inference_enabled", return_value=True):
+            with patch.object(get_inference_engine(), "predict_telemetry_reading", return_value=stub):
+                res = await evaluate_shadow_inference(payload)
+
+        assert res["evaluation_status"] == EvaluationStatus.INSUFFICIENT_EVIDENCE.value
+        assert res["evidence_status"] == EvaluationStatus.INSUFFICIENT_EVIDENCE.value
+        assert res["is_fresh_evaluation"] is False
+        assert res["is_carried_forward"] is False
+        assert res["calibrated_probability"] is None
+        assert res["raw_probability"] is None
+        assert res["ml_risk_score"] is None
+        assert res["ml_risk_tier"] is None
+        assert res["evaluation_timestamp"] is None
+        assert res["window_id"] is None
+        assert res["source_window_id"] is None
+        assert res["source_segment_id"] is None
+        assert res["source_window_index"] is None
+
+    asyncio.run(_test())
+
+
+@pytest.mark.parametrize("valid_prob", [0.0, 0.5, 1.0])
+def test_shadow_inference_accepts_valid_finite_boundary_probabilities(valid_prob):
+    """Finite boundary calibrated_probability values in [0.0, 1.0] must be accepted."""
+    from ml.src.decision import EvaluationStatus
+
+    async def _test():
+        payload = _make_telemetry(user_id="user_b4c_prob_ok")
+        with patch("app.services.inference_service.is_ml_inference_enabled", return_value=True):
+            with patch.object(
+                get_inference_engine(),
+                "predict_telemetry_reading",
+                return_value={
+                    "evaluation_status": EvaluationStatus.WINDOW_EVALUATED.value,
+                    "is_fresh_evaluation": True,
+                    "is_carried_forward": False,
+                    "source_window_id": "u_w_0",
+                    "risk_score": round(valid_prob * 100.0, 2),
+                    "risk_tier": "NORMAL",
+                    "trigger_state": {"calibrated_probability": valid_prob, "raw_probability": valid_prob},
+                    "metadata": {"window_id": "u_w_0", "end_time": "2026-10-11T12:00:00+00:00"},
+                },
+            ):
+                res = await evaluate_shadow_inference(payload)
+
+        assert res["evaluation_status"] == EvaluationStatus.WINDOW_EVALUATED.value
+        assert res["is_fresh_evaluation"] is True
+        assert res["is_carried_forward"] is False
+        assert res["calibrated_probability"] == pytest.approx(valid_prob)
+
+    asyncio.run(_test())
+
+
+def test_shadow_inference_legacy_carried_forward_and_modern_insufficient_precedence():
+    """Verify legacy CARRIED_FORWARD compatibility requires valid prob/provenance, and explicit modern
+    INSUFFICIENT_EVIDENCE overrides contradictory legacy CARRIED_FORWARD fields."""
+    from ml.src.decision import EvaluationStatus
+
+    async def _test():
+        payload = _make_telemetry(
+            user_id="user_b4c_legacy_cf",
+            dt=datetime(2026, 10, 11, 12, 5, 0, tzinfo=timezone.utc),
+        )
+        with patch("app.services.inference_service.is_ml_inference_enabled", return_value=True):
+            # 1) Legacy CARRIED_FORWARD via trigger_state.status with valid provenance & probability
+            with patch.object(
+                get_inference_engine(),
+                "predict_telemetry_reading",
+                return_value={
+                    "timestamp": payload.timestamp.isoformat(),
+                    "risk_score": 64.0,
+                    "risk_tier": "MODERATE",
+                    "trigger_state": {
+                        "status": EvaluationStatus.CARRIED_FORWARD.value,
+                        "calibrated_probability": 0.64,
+                        "raw_probability": 0.61,
+                    },
+                    "metadata": {
+                        "window_id": "user_b4c_legacy_cf_w_2",
+                        "end_time": "2026-10-11T12:01:30+00:00",
+                    },
+                },
+            ):
+                legacy_cf_trig = await evaluate_shadow_inference(payload)
+            assert legacy_cf_trig["evaluation_status"] == EvaluationStatus.CARRIED_FORWARD.value
+            assert legacy_cf_trig["evidence_status"] == EvaluationStatus.CARRIED_FORWARD.value
+            assert legacy_cf_trig["is_fresh_evaluation"] is False
+            assert legacy_cf_trig["is_carried_forward"] is True
+            assert legacy_cf_trig["source_window_id"] == "user_b4c_legacy_cf_w_2"
+            assert legacy_cf_trig["evaluation_timestamp"] == "2026-10-11T12:01:30+00:00"
+            assert legacy_cf_trig["current_telemetry_timestamp"] == payload.timestamp.isoformat()
+
+            # 2) Legacy CARRIED_FORWARD via metadata.evidence_status with valid provenance & probability
+            with patch.object(
+                get_inference_engine(),
+                "predict_telemetry_reading",
+                return_value={
+                    "risk_score": 52.0,
+                    "risk_tier": "MODERATE",
+                    "trigger_state": {
+                        "status": None,
+                        "calibrated_probability": 0.52,
+                        "raw_probability": 0.50,
+                    },
+                    "metadata": {
+                        "evidence_status": EvaluationStatus.CARRIED_FORWARD.value,
+                        "window_id": "user_b4c_legacy_cf_w_3",
+                        "evaluation_timestamp": "2026-10-11T12:03:00+00:00",
+                    },
+                },
+            ):
+                legacy_cf_meta = await evaluate_shadow_inference(payload)
+            assert legacy_cf_meta["evaluation_status"] == EvaluationStatus.CARRIED_FORWARD.value
+            assert legacy_cf_meta["evidence_status"] == EvaluationStatus.CARRIED_FORWARD.value
+            assert legacy_cf_meta["is_fresh_evaluation"] is False
+            assert legacy_cf_meta["is_carried_forward"] is True
+            assert legacy_cf_meta["source_window_id"] == "user_b4c_legacy_cf_w_3"
+            assert legacy_cf_meta["evaluation_timestamp"] == "2026-10-11T12:03:00+00:00"
+
+            # 3) Legacy CARRIED_FORWARD missing or whitespace-only window_id -> rejected as INSUFFICIENT_EVIDENCE
+            for bad_win_meta in (
+                {"end_time": "2026-10-11T12:03:00+00:00"},
+                {"window_id": "   ", "segment_id": "s_0", "window_index": 3, "end_time": "2026-10-11T12:03:00+00:00"},
+            ):
+                with patch.object(
+                    get_inference_engine(),
+                    "predict_telemetry_reading",
+                    return_value={
+                        "risk_score": 52.0,
+                        "risk_tier": "MODERATE",
+                        "trigger_state": {
+                            "status": EvaluationStatus.CARRIED_FORWARD.value,
+                            "calibrated_probability": 0.52,
+                        },
+                        "metadata": bad_win_meta,
+                    },
+                ):
+                    legacy_cf_no_win = await evaluate_shadow_inference(payload)
+                assert legacy_cf_no_win["evaluation_status"] == EvaluationStatus.INSUFFICIENT_EVIDENCE.value
+                assert legacy_cf_no_win["evidence_status"] == EvaluationStatus.INSUFFICIENT_EVIDENCE.value
+                assert legacy_cf_no_win["is_fresh_evaluation"] is False
+                assert legacy_cf_no_win["is_carried_forward"] is False
+                assert legacy_cf_no_win["calibrated_probability"] is None
+                assert legacy_cf_no_win["source_window_id"] is None
+                assert legacy_cf_no_win["evaluation_timestamp"] is None
+
+            # 4) Explicit modern INSUFFICIENT_EVIDENCE takes precedence over contradictory legacy CARRIED_FORWARD
+            #    and must NOT inherit stale provenance from contradictory legacy metadata
+            with patch.object(
+                get_inference_engine(),
+                "predict_telemetry_reading",
+                return_value={
+                    "evaluation_status": EvaluationStatus.INSUFFICIENT_EVIDENCE.value,
+                    "is_fresh_evaluation": False,
+                    "is_carried_forward": False,
+                    "risk_score": 80.0,
+                    "risk_tier": "HIGH",
+                    "trigger_state": {
+                        "status": EvaluationStatus.CARRIED_FORWARD.value,
+                        "carried_forward": True,
+                        "calibrated_probability": 0.80,
+                        "raw_probability": 0.78,
+                    },
+                    "metadata": {
+                        "evidence_status": EvaluationStatus.CARRIED_FORWARD.value,
+                        "window_id": "user_b4c_legacy_cf_w_2",
+                        "segment_id": "user_b4c_legacy_cf_s_0",
+                        "window_index": 2,
+                        "end_time": "2026-10-11T12:01:30+00:00",
+                    },
+                },
+            ):
+                override_res = await evaluate_shadow_inference(payload)
+            assert override_res["evaluation_status"] == EvaluationStatus.INSUFFICIENT_EVIDENCE.value
+            assert override_res["evidence_status"] == EvaluationStatus.INSUFFICIENT_EVIDENCE.value
+            assert override_res["is_fresh_evaluation"] is False
+            assert override_res["is_carried_forward"] is False
+            assert override_res["calibrated_probability"] is None
+            assert override_res["ml_risk_score"] is None
+            assert override_res["ml_risk_tier"] is None
+            assert override_res["window_id"] is None
+            assert override_res["source_window_id"] is None
+            assert override_res["source_segment_id"] is None
+            assert override_res["source_window_index"] is None
+            assert override_res["evaluation_timestamp"] is None
+
+    asyncio.run(_test())
+
+
+def test_shadow_inference_modern_status_precedence_and_flag_consistency():
+    """Explicit modern status takes precedence over legacy trigger/metadata fields, while contradictory
+    modern freshness flags fail safely to INSUFFICIENT_EVIDENCE with cleared provenance."""
+    from ml.src.decision import EvaluationStatus
+
+    async def _test():
+        payload = _make_telemetry(user_id="user_b4c_prec_matrix")
+        with patch("app.services.inference_service.is_ml_inference_enabled", return_value=True):
+            # 1) Modern WINDOW_EVALUATED + is_fresh_evaluation=True + omitted is_carried_forward + legacy carried_forward=True
+            with patch.object(
+                get_inference_engine(),
+                "predict_telemetry_reading",
+                return_value={
+                    "evaluation_status": EvaluationStatus.WINDOW_EVALUATED.value,
+                    "is_fresh_evaluation": True,
+                    "evaluation_timestamp": "2026-10-11T12:01:30+00:00",
+                    "source_window_id": "u_w_1",
+                    "risk_score": 55.0,
+                    "risk_tier": "MODERATE",
+                    "trigger_state": {
+                        "status": EvaluationStatus.CARRIED_FORWARD.value,
+                        "carried_forward": True,
+                        "calibrated_probability": 0.55,
+                        "raw_probability": 0.52,
+                    },
+                    "metadata": {"window_id": "u_w_1", "evidence_status": EvaluationStatus.CARRIED_FORWARD.value},
+                },
+            ):
+                fresh_win = await evaluate_shadow_inference(payload)
+            assert fresh_win["evaluation_status"] == EvaluationStatus.WINDOW_EVALUATED.value
+            assert fresh_win["evidence_status"] == EvaluationStatus.WINDOW_EVALUATED.value
+            assert fresh_win["is_fresh_evaluation"] is True
+            assert fresh_win["is_carried_forward"] is False
+            assert fresh_win["calibrated_probability"] == pytest.approx(0.55)
+
+            # 2) Modern WINDOW_EVALUATED with explicitly contradictory is_carried_forward=True -> INSUFFICIENT_EVIDENCE
+            with patch.object(
+                get_inference_engine(),
+                "predict_telemetry_reading",
+                return_value={
+                    "evaluation_status": EvaluationStatus.WINDOW_EVALUATED.value,
+                    "is_fresh_evaluation": True,
+                    "is_carried_forward": True,
+                    "evaluation_timestamp": "2026-10-11T12:01:30+00:00",
+                    "source_window_id": "u_w_1",
+                    "risk_score": 55.0,
+                    "risk_tier": "MODERATE",
+                    "trigger_state": {"calibrated_probability": 0.55, "raw_probability": 0.52},
+                    "metadata": {"window_id": "u_w_1"},
+                },
+            ):
+                bad_fresh = await evaluate_shadow_inference(payload)
+            assert bad_fresh["evaluation_status"] == EvaluationStatus.INSUFFICIENT_EVIDENCE.value
+            assert bad_fresh["evidence_status"] == EvaluationStatus.INSUFFICIENT_EVIDENCE.value
+            assert bad_fresh["is_fresh_evaluation"] is False
+            assert bad_fresh["is_carried_forward"] is False
+            assert bad_fresh["calibrated_probability"] is None
+            assert bad_fresh["source_window_id"] is None
+            assert bad_fresh["evaluation_timestamp"] is None
+
+            # 3) Modern CARRIED_FORWARD with explicit is_carried_forward=False -> INSUFFICIENT_EVIDENCE
+            with patch.object(
+                get_inference_engine(),
+                "predict_telemetry_reading",
+                return_value={
+                    "evaluation_status": EvaluationStatus.CARRIED_FORWARD.value,
+                    "is_fresh_evaluation": False,
+                    "is_carried_forward": False,
+                    "evaluation_timestamp": "2026-10-11T12:01:30+00:00",
+                    "source_window_id": "u_w_0",
+                    "risk_score": 45.0,
+                    "risk_tier": "MODERATE",
+                    "trigger_state": {"calibrated_probability": 0.45, "raw_probability": 0.44},
+                    "metadata": {"window_id": "u_w_0"},
+                },
+            ):
+                bad_cf = await evaluate_shadow_inference(payload)
+            assert bad_cf["evaluation_status"] == EvaluationStatus.INSUFFICIENT_EVIDENCE.value
+            assert bad_cf["evidence_status"] == EvaluationStatus.INSUFFICIENT_EVIDENCE.value
+            assert bad_cf["is_fresh_evaluation"] is False
+            assert bad_cf["is_carried_forward"] is False
+            assert bad_cf["calibrated_probability"] is None
+            assert bad_cf["source_window_id"] is None
+            assert bad_cf["evaluation_timestamp"] is None
+
+            # 4) Modern ERROR, DEGRADED_SIGNAL_FALLBACK, and ACCUMULATING_WINDOW (including via metadata.evaluation_status)
+            #    retain classifications despite contradictory legacy fields
+            with patch.object(
+                get_inference_engine(),
+                "predict_telemetry_reading",
+                return_value={
+                    "evaluation_status": EvaluationStatus.ERROR.value,
+                    "is_fresh_evaluation": False,
+                    "is_carried_forward": False,
+                    "risk_score": 90.0,
+                    "risk_tier": "CRITICAL",
+                    "trigger_state": {
+                        "status": EvaluationStatus.CARRIED_FORWARD.value,
+                        "frozen_reason": "DEGRADED_SIGNAL_PDR_FALLBACK",
+                        "calibrated_probability": 0.90,
+                    },
+                    "metadata": {"evidence_status": EvaluationStatus.WINDOW_EVALUATED.value, "window_id": "u_w_0"},
+                },
+            ):
+                err_res = await evaluate_shadow_inference(payload)
+            assert err_res["engine_status"] == "FAILED"
+            assert err_res["evaluation_status"] == EvaluationStatus.ERROR.value
+            assert err_res["evidence_status"] == EvaluationStatus.ERROR.value
+
+            with patch.object(
+                get_inference_engine(),
+                "predict_telemetry_reading",
+                return_value={
+                    "evaluation_status": EvaluationStatus.DEGRADED_SIGNAL_FALLBACK.value,
+                    "is_fresh_evaluation": False,
+                    "is_carried_forward": False,
+                    "risk_score": 85.0,
+                    "risk_tier": "HIGH",
+                    "trigger_state": {"status": "EVALUATED", "calibrated_probability": 0.85},
+                    "metadata": {"evidence_status": EvaluationStatus.WINDOW_EVALUATED.value, "window_id": "u_w_0"},
+                },
+            ):
+                deg_res = await evaluate_shadow_inference(payload)
+            assert deg_res["evaluation_status"] == EvaluationStatus.DEGRADED_SIGNAL_FALLBACK.value
+            assert deg_res["evidence_status"] == EvaluationStatus.DEGRADED_SIGNAL_FALLBACK.value
+            assert deg_res["is_fresh_evaluation"] is False
+            assert deg_res["is_carried_forward"] is False
+            assert deg_res["calibrated_probability"] is None
+            assert deg_res["source_window_id"] is None
+
+            with patch.object(
+                get_inference_engine(),
+                "predict_telemetry_reading",
+                return_value={
+                    "is_fresh_evaluation": False,
+                    "is_carried_forward": False,
+                    "risk_score": 70.0,
+                    "trigger_state": {
+                        "status": EvaluationStatus.CARRIED_FORWARD.value,
+                        "carried_forward": True,
+                        "calibrated_probability": 0.70,
+                    },
+                    "metadata": {
+                        "evaluation_status": EvaluationStatus.ACCUMULATING_WINDOW.value,
+                        "evidence_status": EvaluationStatus.CARRIED_FORWARD.value,
+                        "window_id": "u_w_0",
+                    },
+                },
+            ):
+                acc_meta_res = await evaluate_shadow_inference(payload)
+            assert acc_meta_res["evaluation_status"] == EvaluationStatus.ACCUMULATING_WINDOW.value
+            assert acc_meta_res["evidence_status"] == EvaluationStatus.INSUFFICIENT_EVIDENCE.value
+            assert acc_meta_res["is_fresh_evaluation"] is False
+            assert acc_meta_res["is_carried_forward"] is False
+            assert acc_meta_res["calibrated_probability"] is None
+            assert acc_meta_res["source_window_id"] is None
+
+    asyncio.run(_test())
+
+
+def test_shadow_inference_preserves_legitimate_non_evaluable_window_provenance_and_raw_prob_range():
+    """Genuinely completed non-evaluable ML windows retain source provenance with null probs, and valid
+    finite raw_probability outside [0, 1] is not rejected when calibrated_probability is valid."""
+    from ml.src.decision import EvaluationStatus
+
+    async def _test():
+        # 1) Live stationary sequence -> completed non-evaluable window retains source provenance & timestamp
+        t0 = datetime(2026, 10, 11, 15, 0, 0, tzinfo=timezone.utc)
+        stationary = [
+            _make_telemetry(
+                user_id="user_b4c_non_eval",
+                dt=t0 + timedelta(seconds=sec),
+                lat=39.9800,
+                lng=116.3100,
+                speed_mps=0.0,
+            )
+            for sec in (0, 30, 60, 90, 120)
+        ]
+        with patch("app.services.inference_service.is_ml_inference_enabled", return_value=True):
+            live_outs = [await evaluate_shadow_inference(r) for r in stationary]
+        non_eval = live_outs[-1]
+        assert non_eval["evaluation_status"] == EvaluationStatus.INSUFFICIENT_EVIDENCE.value
+        assert non_eval["evidence_status"] == EvaluationStatus.INSUFFICIENT_EVIDENCE.value
+        assert non_eval["is_fresh_evaluation"] is False
+        assert non_eval["is_carried_forward"] is False
+        assert non_eval["calibrated_probability"] is None
+        assert non_eval["raw_probability"] is None
+        assert non_eval["source_window_id"] == "user_b4c_non_eval_w_0"
+        assert non_eval["source_segment_id"] is not None
+        assert non_eval["source_window_index"] == 0
+        assert non_eval["evaluation_timestamp"] is not None
+
+        # 2) Finite raw_probability outside [0, 1] is preserved when calibrated_probability is valid in [0, 1],
+        #    while non-finite/bool raw_probability safely maps to None.
+        payload = _make_telemetry(user_id="user_b4c_raw_prob")
+        with patch("app.services.inference_service.is_ml_inference_enabled", return_value=True):
+            with patch.object(
+                get_inference_engine(),
+                "predict_telemetry_reading",
+                return_value={
+                    "evaluation_status": EvaluationStatus.WINDOW_EVALUATED.value,
+                    "is_fresh_evaluation": True,
+                    "is_carried_forward": False,
+                    "source_window_id": "u_w_raw",
+                    "risk_score": 65.0,
+                    "risk_tier": "SUSPICIOUS",
+                    "trigger_state": {"calibrated_probability": 0.65, "raw_probability": 1.35},
+                    "metadata": {"window_id": "u_w_raw", "end_time": "2026-10-11T15:05:00+00:00"},
+                },
+            ):
+                raw_out_range = await evaluate_shadow_inference(payload)
+            assert raw_out_range["evaluation_status"] == EvaluationStatus.WINDOW_EVALUATED.value
+            assert raw_out_range["calibrated_probability"] == pytest.approx(0.65)
+            assert raw_out_range["raw_probability"] == pytest.approx(1.35)
+
+            with patch.object(
+                get_inference_engine(),
+                "predict_telemetry_reading",
+                return_value={
+                    "evaluation_status": EvaluationStatus.WINDOW_EVALUATED.value,
+                    "is_fresh_evaluation": True,
+                    "is_carried_forward": False,
+                    "source_window_id": "u_w_raw2",
+                    "risk_score": 65.0,
+                    "risk_tier": "SUSPICIOUS",
+                    "trigger_state": {"calibrated_probability": 0.65, "raw_probability": float("nan")},
+                    "metadata": {"window_id": "u_w_raw2", "end_time": "2026-10-11T15:05:00+00:00"},
+                },
+            ):
+                raw_nan = await evaluate_shadow_inference(payload)
+            assert raw_nan["evaluation_status"] == EvaluationStatus.WINDOW_EVALUATED.value
+            assert raw_nan["calibrated_probability"] == pytest.approx(0.65)
+            assert raw_nan["raw_probability"] is None
+
+    asyncio.run(_test())

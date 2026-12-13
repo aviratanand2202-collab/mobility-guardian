@@ -102,6 +102,25 @@
             }
           },
           "required": ["heart_rate_bpm", "timestamp", "wear_state"]
+        },
+        "indoor_context": {
+          "type": ["object", "null"],
+          "description": "Optional indoor positioning metadata when external IPS hardware (BLE/UWB/Wi-Fi RTT) is present. Never inferred from GPS.",
+          "properties": {
+            "building_id": { "type": ["string", "null"] },
+            "building_name": { "type": ["string", "null"] },
+            "floor_label": { "type": ["string", "null"] },
+            "floor_number": { "type": ["integer", "null"] },
+            "room_id": { "type": ["string", "null"] },
+            "room_label": { "type": ["string", "null"] },
+            "restricted_area": { "type": "boolean", "default": false },
+            "positioning_source": {
+              "type": "string",
+              "enum": ["NONE", "BLE_BEACON", "UWB", "WIFI_RTT", "BAROMETRIC_FUSED"],
+              "default": "NONE"
+            },
+            "infrastructure_available": { "type": "boolean", "default": false }
+          }
         }
       }
     },
@@ -354,6 +373,24 @@
         "zone_id": {
           "type": ["string", "null"],
           "description": "Optional patient safe zone ID associated with boundary breach alerts."
+        },
+        "acknowledged_at": {
+          "type": ["string", "null"],
+          "format": "date-time",
+          "description": "Timestamp when an active alert was acknowledged by a caregiver."
+        },
+        "acknowledged_by": {
+          "type": ["string", "null"],
+          "description": "User ID of the caregiver who acknowledged the alert."
+        },
+        "escalated_at": {
+          "type": ["string", "null"],
+          "format": "date-time",
+          "description": "Timestamp when an active alert was escalated to secondary contacts / emergency tier."
+        },
+        "escalated_by": {
+          "type": ["string", "null"],
+          "description": "User ID of the primary caregiver who escalated the alert."
         }
       }
     },
@@ -422,13 +459,19 @@
 
     "SafeZoneRecord": {
       "type": "object",
-      "description": "Patient-specific safe zone (Home, Company, etc.) configuration.",
+      "description": "Patient-specific safe zone / saved place (Home, School, Hospital, Relatives' Home, Custom) configuration.",
       "required": ["zone_id", "user_id", "name", "geometry_type", "is_enabled"],
       "properties": {
         "zone_id": { "type": "string" },
         "user_id": { "type": "string" },
         "name": { "type": "string" },
         "description": { "type": ["string", "null"] },
+        "category": {
+          "type": "string",
+          "enum": ["home", "school", "hospital", "relatives_home", "custom"],
+          "default": "custom",
+          "description": "Saved place category: Home, School, Hospital, Relatives' Home, or Custom."
+        },
         "geometry_type": { "type": "string", "enum": ["circle", "polygon"] },
         "center_lat": { "type": ["number", "null"], "minimum": -90, "maximum": 90 },
         "center_lng": { "type": ["number", "null"], "minimum": -180, "maximum": 180 },
@@ -445,6 +488,36 @@
         "is_enabled": { "type": "boolean" },
         "created_at": { "type": "string", "format": "date-time" },
         "updated_at": { "type": "string", "format": "date-time" }
+      }
+    },
+
+    "DailyMovementSummary": {
+      "type": "object",
+      "description": "Read-only daily patient movement summary derived from valid persisted telemetry, safe zones, and alerts.",
+      "required": [
+        "user_id",
+        "date",
+        "timezone",
+        "window_start_utc",
+        "window_end_utc",
+        "unverified_time_sec",
+        "frequently_visited_places",
+        "unusual_events",
+        "data_coverage"
+      ],
+      "properties": {
+        "user_id": { "type": "string" },
+        "date": { "type": "string", "format": "date" },
+        "timezone": { "type": "string" },
+        "window_start_utc": { "type": "string", "format": "date-time" },
+        "window_end_utc": { "type": "string", "format": "date-time" },
+        "distance_travelled_m": { "type": ["number", "null"], "minimum": 0 },
+        "time_inside_safe_zones_sec": { "type": ["number", "null"], "minimum": 0 },
+        "time_outside_safe_zones_sec": { "type": ["number", "null"], "minimum": 0 },
+        "unverified_time_sec": { "type": "number", "minimum": 0 },
+        "frequently_visited_places": { "type": "array" },
+        "unusual_events": { "type": "object" },
+        "data_coverage": { "type": "object" }
       }
     }
   }

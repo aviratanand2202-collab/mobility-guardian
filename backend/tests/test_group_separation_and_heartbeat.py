@@ -563,3 +563,73 @@ def test_companion_simulation_rejoining_and_autoresolution():
     alert_resp = client.get(f"/api/alerts/{active_alert_id}")
     assert alert_resp.status_code == 200
     assert alert_resp.json()["status"] == "AUTO_RESOLVED"
+
+
+def test_duplicate_and_out_of_order_group_separation_packets_hold_state():
+    """Batch 4E: Duplicate and out-of-order patient timestamps must not advance separation/reunite counters
+    or falsely resolve an active companion separation alert."""
+    client = TestClient(app)
+    patient_id = "patient_sep_ooo_dup"
+    comp_id = "comp_sep_ooo_dup"
+    _grant_consent(client, patient_id)
+    _create_active_companion_session(patient_id, comp_id, 12.9716, 77.5946)
+    now = datetime.now(timezone.utc)
+
+    # 1. Reading 1 at `now` -> SEPARATION_PENDING (1 of 2)
+    r1 = asyncio.run(
+        evaluate_group_separation(
+            patient_id=patient_id,
+            patient_lat=12.9740,
+            patient_lng=77.5946,
+            patient_accuracy_m=5.0,
+            patient_timestamp=now,
+        )
+    )
+    assert r1.status == "SEPARATION_PENDING"
+    assert r1.consecutive_separated == 1
+
+    # 2. Duplicate retry at exact `now` -> must stay SEPARATION_PENDING with 0 alerts
+    r_dup = asyncio.run(
+        evaluate_group_separation(
+            patient_id=patient_id,
+            patient_lat=12.9740,
+            patient_lng=77.5946,
+            patient_accuracy_m=5.0,
+            patient_timestamp=now,
+        )
+    )
+    assert r_dup.status == "SEPARATION_PENDING"
+    assert r_dup.action == "NONE"
+    assert r_dup.consecutive_separated == 1
+
+    # 3. In-order `now + 2s` confirms SEPARATED alert
+    r2 = asyncio.run(
+        evaluate_group_separation(
+            patient_id=patient_id,
+            patient_lat=12.9740,
+            patient_lng=77.5946,
+            patient_accuracy_m=5.0,
+            patient_timestamp=now + timedelta(seconds=2),
+        )
+    )
+    assert r2.status == "SEPARATED"
+    assert r2.action == "ALERT_TRIGGERED"
+    alert_id = r2.alert_id
+
+    # 4. Out-of-order delayed united packets (< now + 2s) must NOT falsely auto-resolve
+    for delta in (-10, -5):
+        r_old = asyncio.run(
+            evaluate_group_separation(
+                patient_id=patient_id,
+                patient_lat=12.9716,
+                patient_lng=77.5946,
+                patient_accuracy_m=5.0,
+                patient_timestamp=now + timedelta(seconds=delta),
+            )
+        )
+        assert r_old.status == "SEPARATED"
+        assert r_old.action == "NONE"
+
+    alert_resp = client.get(f"/api/alerts/{alert_id}")
+    assert alert_resp.status_code == 200
+    assert alert_resp.json()["status"] == "PENDING"

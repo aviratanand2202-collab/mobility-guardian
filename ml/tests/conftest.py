@@ -18,9 +18,12 @@ if str(_REPO_ROOT) not in sys.path:
 if str(_BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(_BACKEND_DIR))
 
-# Force isolated test database environment variables before any app module imports
+# Force isolated test database & explicit test-mode environment before any app module imports
 os.environ["DATABASE_PATH"] = str(_TEST_DB_PATH)
 os.environ["DATABASE_URL"] = f"sqlite+aiosqlite:///{_TEST_DB_PATH}"
+os.environ.setdefault("APP_ENV", "test")
+os.environ.setdefault("ALLOW_UNAUTHENTICATED_DEV", "true")
+os.environ.setdefault("ENABLE_DEV_SIMULATION", "true")
 
 # If app.db or backend.app.db was already imported prior to conftest load, rebind engine
 for mod_name in ("backend.app.db", "app.db"):

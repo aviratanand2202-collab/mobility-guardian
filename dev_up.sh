@@ -21,12 +21,39 @@ cd "$ROOT_DIR" || exit 1
 
 echo -e "${BOLD}--- Initializing Predictive Geofencing Development Environment ---${NC}"
 
-# Default to demo_app.db if DATABASE_PATH is not explicitly supplied
+# Default to demo_app.db if present, otherwise existing app.db, unless DATABASE_PATH is explicitly supplied
 if [ -z "$DATABASE_PATH" ]; then
-    if command -v cygpath >/dev/null 2>&1; then
-        export DATABASE_PATH="$(cygpath -w "$ROOT_DIR/backend/app/data/demo_app.db")"
+    if [ -f "$ROOT_DIR/backend/app/data/demo_app.db" ]; then
+        _DEFAULT_DB="$ROOT_DIR/backend/app/data/demo_app.db"
+    elif [ -f "$ROOT_DIR/backend/app/data/app.db" ]; then
+        _DEFAULT_DB="$ROOT_DIR/backend/app/data/app.db"
     else
-        export DATABASE_PATH="$ROOT_DIR/backend/app/data/demo_app.db"
+        _DEFAULT_DB="$ROOT_DIR/backend/app/data/demo_app.db"
+    fi
+    if command -v cygpath >/dev/null 2>&1; then
+        export DATABASE_PATH="$(cygpath -w "$_DEFAULT_DB")"
+    else
+        export DATABASE_PATH="$_DEFAULT_DB"
+    fi
+fi
+
+# Configure explicit development defaults for local loopback preview (never active in production)
+if [ -z "$APP_ENV" ] && [ -z "$MOBILITY_ENV" ]; then
+    export APP_ENV="development"
+fi
+_EFFECTIVE_ENV="${APP_ENV:-${MOBILITY_ENV:-production}}"
+if [ "$_EFFECTIVE_ENV" = "development" ] && [ "${APP_ENV:-development}" = "${MOBILITY_ENV:-development}" ] && [ -z "$ALLOW_UNAUTHENTICATED_DEV" ]; then
+    export ALLOW_UNAUTHENTICATED_DEV="true"
+fi
+if command -v cygpath >/dev/null 2>&1; then
+    _WIN_ROOT="$(cygpath -w "$ROOT_DIR")"
+    _WIN_BACKEND="$(cygpath -w "$ROOT_DIR/backend")"
+    if [[ ";${PYTHONPATH:-};" != *";${_WIN_ROOT};"* ]]; then
+        export PYTHONPATH="${_WIN_ROOT};${_WIN_BACKEND}${PYTHONPATH:+;${PYTHONPATH}}"
+    fi
+else
+    if [[ ":${PYTHONPATH:-}:" != *":${ROOT_DIR}:"* ]]; then
+        export PYTHONPATH="${ROOT_DIR}:${ROOT_DIR}/backend${PYTHONPATH:+:${PYTHONPATH}}"
     fi
 fi
 
@@ -158,29 +185,27 @@ prefix_frontend() {
 # 4. Launch Services in Background
 # ------------------------------------------------------------------------------
 
-echo -e "${YELLOW}Starting backend service (FastAPI on port 8000)...${NC}"
-echo -e "${CYAN}[CONFIG]${NC}   Database path: $DATABASE_PATH"
+echo -e "${YELLOW}Starting backend service (FastAPI on 127.0.0.1:8000)...${NC}"
+printf '%b' "${CYAN}[CONFIG]${NC}   Database path: "
+echo "$DATABASE_PATH"
+echo -e "${CYAN}[CONFIG]${NC}   Environment: $_EFFECTIVE_ENV | Host binding: 127.0.0.1 only | ALLOW_UNAUTHENTICATED_DEV=${ALLOW_UNAUTHENTICATED_DEV:-false}"
+if [ "$_EFFECTIVE_ENV" = "development" ] && [ "${ALLOW_UNAUTHENTICATED_DEV:-false}" = "true" ]; then
+    echo -e "${YELLOW}[AUTH]${NC}     Local loopback dev preview mode active (set ALLOW_UNAUTHENTICATED_DEV=false to enforce Login/RBAC)."
+fi
 (
     cd "$ROOT_DIR/backend" || exit 1
     python -m uvicorn app.main:app --reload --host 127.0.0.1 --port 8000 2>&1 | prefix_backend
 ) &
 BACKEND_PID=$!
 
-echo -e "${YELLOW}Starting frontend service (Vite on port 5173)...${NC}"
-(
-    cd "$ROOT_DIR/frontend" || exit 1
-    npm run dev 2>&1 | prefix_frontend
-) &
-FRONTEND_PID=$!
-
 # ------------------------------------------------------------------------------
-# 5. Active Health Polling
+# 5. Active Backend Health Check BEFORE Starting Vite Proxy
 # ------------------------------------------------------------------------------
 
-echo -e "${YELLOW}Waiting for backend health check (http://localhost:8000/health)...${NC}"
+echo -e "${YELLOW}Waiting for backend health check (http://127.0.0.1:8000/health)...${NC}"
 BACKEND_READY=false
-for _ in $(seq 1 30); do
-    if curl -s -f http://localhost:8000/health >/dev/null 2>&1; then
+for _ in $(seq 1 40); do
+    if curl -s -f http://127.0.0.1:8000/health >/dev/null 2>&1; then
         BACKEND_READY=true
         break
     fi
@@ -188,15 +213,22 @@ for _ in $(seq 1 30); do
 done
 
 if [ "$BACKEND_READY" = false ]; then
-    echo -e "${RED}[ERROR] Backend failed to become healthy within 15 seconds.${NC}"
+    echo -e "${RED}[ERROR] Backend failed to become healthy within 20 seconds.${NC}"
     exit 1
 fi
 echo -e "${GREEN}[BACKEND READY]${NC} Health check passed."
 
-echo -e "${YELLOW}Waiting for frontend dev server (http://localhost:5173/)...${NC}"
+echo -e "${YELLOW}Starting frontend service (Vite on 127.0.0.1:5173)...${NC}"
+(
+    cd "$ROOT_DIR/frontend" || exit 1
+    npm run dev 2>&1 | prefix_frontend
+) &
+FRONTEND_PID=$!
+
+echo -e "${YELLOW}Waiting for frontend dev server (http://127.0.0.1:5173/)...${NC}"
 FRONTEND_READY=false
 for _ in $(seq 1 30); do
-    if curl -s -f http://localhost:5173/ >/dev/null 2>&1; then
+    if curl -s -f http://127.0.0.1:5173/ >/dev/null 2>&1; then
         FRONTEND_READY=true
         break
     fi

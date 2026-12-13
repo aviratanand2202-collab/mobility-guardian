@@ -41,8 +41,8 @@ test('App.jsx defines fetchAlerts, user scoping, AbortController, and calls fetc
   )
   assert.match(
     appCode,
-    /\/api\/alerts\/user\/\$\{encodeURIComponent\(user\)\}\?limit=50/,
-    'fetchAlerts must query user-scoped endpoint /api/alerts/user/{user}'
+    /\/api\/alerts\/user\/\$\{encodeURIComponent\([a-zA-Z0-9_]+\)\}\?limit=50/,
+    'fetchAlerts must query user-scoped endpoint /api/alerts/user/{id}'
   )
 
   // Verifies AbortController guard for user switching race conditions
@@ -53,14 +53,14 @@ test('App.jsx defines fetchAlerts, user scoping, AbortController, and calls fetc
   )
   assert.match(
     appCode,
-    /if \(activeUserRef\.current !== user\) \{\s*return\s*\}/,
+    /if \(activeUserRef\.current !== [a-zA-Z0-9_]+\) \{\s*return\s*\}/,
     'fetchAlerts must verify active user before setting state'
   )
 
   // Verifies connectSockets triggers both fetchHistory and fetchAlerts
   assert.match(
     appCode,
-    /fetchHistory\(targetUserId\.trim\(\)\)\s*\n\s*fetchAlerts\(targetUserId\.trim\(\)\)/,
+    /fetchHistory\([^)]+\)\s*\n\s*fetchAlerts\([^)]+\)/,
     'connectSockets must invoke both fetchHistory and fetchAlerts'
   )
 

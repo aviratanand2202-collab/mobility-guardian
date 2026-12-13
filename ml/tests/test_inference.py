@@ -87,8 +87,11 @@ def test_threshold_and_calibrator_loading(engine):
 
     for h in [120, 360, 600, 840]:
         h_str = f"horizon_{h}s"
-        expected_thresh = report["horizons"][h_str]["optimal_parameters"]["xgb_best_threshold"]
-        assert abs(engine.thresholds[h] - expected_thresh) < 1e-6
+        expected_raw_thresh = report["horizons"][h_str]["optimal_parameters"]["xgb_best_threshold"]
+        assert engine.threshold_spaces[h] == "raw"
+        assert abs(engine.raw_thresholds[h] - expected_raw_thresh) < 1e-6
+        expected_cal_thresh = engine.compute_calibrated_probability(expected_raw_thresh, h)
+        assert abs(engine.thresholds[h] - expected_cal_thresh) < 1e-9
         assert h in engine.calibrators
         assert "coef" in engine.calibrators[h]
         assert "intercept" in engine.calibrators[h]

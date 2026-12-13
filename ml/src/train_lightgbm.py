@@ -140,6 +140,7 @@ def train_and_serialize_lightgbm_models(
         "n_features": len(feature_cols),
         "target_features": list(cfg.target_features),
         "horizons_sec": list(cfg.horizons_sec),
+        "threshold_space": "calibrated",
         "hyperparameter_search": {
             "strategy": "Validation PR-AUC candidate screening followed by gradient boosting",
             "candidates": [
@@ -308,6 +309,7 @@ def train_and_serialize_lightgbm_models(
             "horizon_sec": h,
             "model_file": model_filename,
             "optimal_threshold": best_thresh,
+            "threshold_space": "calibrated",
             "n_estimators": 250,
             "scale_pos_weight": scale_pos,
             "selected_hyperparameters": best_candidate,

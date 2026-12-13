@@ -24,7 +24,14 @@ export default function CompanionInvitePortal({ inviteToken, onClose }) {
 
     const loadInvite = async () => {
       try {
-        const res = await fetch(`/api/companion/invite/${encodeURIComponent(inviteToken)}`)
+        const res = await fetch('/api/companion/invite/inspect', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Companion-Token': inviteToken,
+          },
+          body: JSON.stringify({}),
+        })
         if (!res.ok) {
           const data = await res.json().catch(() => ({}))
           throw new Error(data.detail || `Server returned ${res.status}`)
@@ -71,7 +78,7 @@ export default function CompanionInvitePortal({ inviteToken, onClose }) {
 
       setGpsAccuracy(acc)
       try {
-        const res = await fetch(`/api/companion/sessions/${sessionId}/location`, {
+        const res = await fetch(`/api/companion/sessions/${encodeURIComponent(sessionId)}/location`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -113,9 +120,12 @@ export default function CompanionInvitePortal({ inviteToken, onClose }) {
     setErrorMsg(null)
 
     try {
-      const res = await fetch(`/api/companion/invite/${encodeURIComponent(inviteToken)}/consent`, {
+      const res = await fetch('/api/companion/invite/consent', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Companion-Token': inviteToken,
+        },
         body: JSON.stringify({
           granted,
           companion_alias: alias || 'Trusted Companion',
@@ -154,8 +164,11 @@ export default function CompanionInvitePortal({ inviteToken, onClose }) {
       }
 
       await fetch(
-        `/api/companion/sessions/${inviteData.session_id}/stop-sharing?companion_token=${encodeURIComponent(inviteToken)}`,
-        { method: 'POST' }
+        `/api/companion/sessions/${encodeURIComponent(inviteData.session_id)}/stop-sharing`,
+        {
+          method: 'POST',
+          headers: { 'X-Companion-Token': inviteToken },
+        }
       )
       setSessionStatus('ENDED')
     } catch (err) {
@@ -172,7 +185,7 @@ export default function CompanionInvitePortal({ inviteToken, onClose }) {
       // Default coordinate in neighborhood (San Francisco reference)
       const lat = 37.7749 + (Math.random() - 0.5) * 0.0004
       const lng = -122.4194 + (Math.random() - 0.5) * 0.0004
-      await fetch(`/api/companion/sessions/${inviteData.session_id}/location`, {
+      await fetch(`/api/companion/sessions/${encodeURIComponent(inviteData.session_id)}/location`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

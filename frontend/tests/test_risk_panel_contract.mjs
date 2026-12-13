@@ -22,13 +22,20 @@ const __dirname = path.dirname(__filename)
 // Verify file exists and contains the required Step 6 logic
 const riskPanelPath = path.resolve(__dirname, '../src/components/RiskPanel.jsx')
 const riskPanelCode = fs.readFileSync(riskPanelPath, 'utf8')
+const mlStatusPath = path.resolve(__dirname, '../src/components/mlEvaluationStatus.js')
+const mlStatusCode = fs.readFileSync(mlStatusPath, 'utf8')
 
 test('RiskPanel source code contains required shadow ML evaluation structures', (t) => {
-  // 1. Derives mlEvaluation strictly preventing stale carry-over
+  // 1. Derives mlEvaluation strictly preventing stale carry-over and delegates to canonical resolver
   assert.match(
     riskPanelCode,
     /const mlEvaluation = currentRisk \? currentRisk\.ml_evaluation : latestHistory\?\.ml_evaluation/,
     'Must derive mlEvaluation without stale carry-over when currentRisk is present'
+  )
+  assert.match(
+    riskPanelCode,
+    /const mlState = resolveMlEvaluationState\(mlEvaluation/,
+    'RiskPanel must resolve ML status via canonical 6-state resolveMlEvaluationState'
   )
 
   // 2. Only renders ML card when mlEvaluation is present
@@ -50,28 +57,33 @@ test('RiskPanel source code contains required shadow ML evaluation structures', 
     'Must clearly label kinematic outlier probability'
   )
 
-  // 4. Insufficient evidence handling
+  // 4. Insufficient evidence / collecting telemetry handling (canonical status helper + panel binding)
   assert.match(
-    riskPanelCode,
+    mlStatusCode,
     /Collecting telemetry/,
-    'Must display "Collecting telemetry" when evidence is insufficient'
+    'mlEvaluationStatus must display "Collecting telemetry" when accumulating window'
   )
   assert.match(
-    riskPanelCode,
+    mlStatusCode,
     /Safety cannot be verified from incomplete evidence/,
-    'Must explicitly state safety cannot be verified from incomplete evidence'
+    'mlEvaluationStatus must state safety cannot be verified from incomplete evidence'
   )
 
   // 5. Unavailable / Error handling
   assert.match(
-    riskPanelCode,
+    mlStatusCode,
     /ML Evaluation Unavailable/,
-    'Must display neutral "ML Evaluation Unavailable" on error or timeout'
+    'mlEvaluationStatus must provide neutral "ML Evaluation Unavailable" on missing/unavailable evaluation'
+  )
+  assert.match(
+    mlStatusCode,
+    /Observational signal offline\. Operational risk monitoring remains active\./,
+    'mlEvaluationStatus must show neutral explanation without exposing internal error tracebacks'
   )
   assert.match(
     riskPanelCode,
-    /Observational signal temporarily offline/,
-    'Must show neutral explanation without exposing internal error tracebacks'
+    /\{mlState\.title\}[\s\S]*?\{mlState\.description\}/,
+    'RiskPanel must render resolver title and description'
   )
 
   // 6. Observational disclaimer
@@ -319,8 +331,13 @@ test('6. TechnicalDashboard historical records table correctly formats ML Eval c
   )
   assert.match(
     techCode,
-    /\(entry\.ml_evaluation\.calibrated_probability \* 100\)\.toFixed\(1\)/,
-    'Must format historical probability as percentage'
+    /formatMlEvalTableCell\(entry\.ml_evaluation\)/,
+    'TechnicalDashboard must format historical ML Eval via formatMlEvalTableCell'
+  )
+  assert.match(
+    mlStatusCode,
+    /\(Number\(mlEvaluation\.calibrated_probability\) \* 100\)\.toFixed\(1\)/,
+    'formatMlEvalTableCell must format historical probability as percentage'
   )
 })
 
@@ -353,27 +370,33 @@ test('7. TechnicalDashboard historical table sorts entries newest first (descend
   assert.equal(sorted[2].id, 3, 'Oldest record must be last')
 })
 
-test('8. App.jsx queries limit=100 and resets live risk/alert messages on socket reconnect/disconnect', () => {
+test('8. App.jsx queries limit=100 with encoded userId and resets live risk/alert state cleanly', () => {
   const appPath = path.resolve(__dirname, '../src/App.jsx')
   const appCode = fs.readFileSync(appPath, 'utf8')
 
-  // History query limit increased to 100 to prevent truncating newer evaluated records
+  // History query limit increased to 100 with URI-encoded user ID
   assert.match(
     appCode,
-    /\/api\/risk-history\/\$\{targetUserId\}\?limit=100/,
-    'fetchHistory must query with limit=100'
+    /\/api\/risk-history\/\$\{encodeURIComponent\([^)]+\)\}\?limit=100/,
+    'fetchHistory must query URI-encoded user ID with limit=100'
   )
 
-  // Live messages reset in disconnectSockets and connectSockets
+  // disconnectSockets resets live riskMessages while intentionally preserving alertMessages on disconnect
   assert.match(
     appCode,
-    /disconnectSockets = \(\) => \{[\s\S]*?setRiskMessages\(\[\]\)[\s\S]*?setAlertMessages\(\[\]\)/,
-    'disconnectSockets must reset riskMessages and alertMessages'
+    /disconnectSockets = \(\) => \{[\s\S]*?setRiskMessages\(\[\]\)/,
+    'disconnectSockets must reset riskMessages'
   )
   assert.match(
     appCode,
-    /connectSockets = \([a-zA-Z0-9_]+\) => \{[\s\S]*?setRiskMessages\(\[\]\)[\s\S]*?setAlertMessages\(\[\]\)/,
-    'connectSockets must reset riskMessages and alertMessages'
+    /connectSockets = \([a-zA-Z0-9_]+\) => \{[\s\S]*?setRiskMessages\(\[\]\)/,
+    'connectSockets must reset riskMessages'
+  )
+  // User switch clears prior user alerts & riskMessages
+  assert.match(
+    appCode,
+    /if \(!isSameUserRefresh\) \{[\s\S]*?setRiskMessages\(\[\]\)[\s\S]*?setAlertMessages\(\[\]\)/,
+    'fetchHistory must reset both riskMessages and alertMessages when switching users'
   )
 })
 

@@ -80,6 +80,31 @@ class CellDismissalState:
         return 1.0 - suppression
 
 
+def row_to_cell_state(grid_cell_id: str, row: CellDismissalStateRow | None) -> CellDismissalState:
+    """Convert an optional CellDismissalStateRow into a UTC-normalized CellDismissalState."""
+    if row is None:
+        return CellDismissalState(grid_cell_id=grid_cell_id)
+    timestamps = []
+    for ts in json.loads(row.dismissal_timestamps or "[]"):
+        dt = datetime.fromisoformat(ts)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        else:
+            dt = dt.astimezone(timezone.utc)
+        timestamps.append(dt)
+    clock_start = row.decay_clock_start
+    if clock_start is not None:
+        if clock_start.tzinfo is None:
+            clock_start = clock_start.replace(tzinfo=timezone.utc)
+        else:
+            clock_start = clock_start.astimezone(timezone.utc)
+    return CellDismissalState(
+        grid_cell_id=row.grid_cell_id,
+        decay_clock_start=clock_start,
+        dismissal_timestamps=timestamps,
+    )
+
+
 async def get_or_create_cell_state(grid_cell_id: str) -> CellDismissalState:
     """Load a CellDismissalState from the DB, or create a fresh one."""
     async with async_session() as session:
@@ -89,25 +114,7 @@ async def get_or_create_cell_state(grid_cell_id: str) -> CellDismissalState:
             )
         )
         row = result.scalar_one_or_none()
-    if row is None:
-        return CellDismissalState(grid_cell_id=grid_cell_id)
-    # Deserialize dismissal_timestamps from JSON into real datetime objects.
-    timestamps = []
-    for ts in json.loads(row.dismissal_timestamps):
-        dt = datetime.fromisoformat(ts)
-        if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=timezone.utc)
-        timestamps.append(dt)
-    # SQLite does not persist timezone info. All timestamps in this system
-    # are UTC, so re-attach timezone.utc if the value came back naive.
-    clock_start = row.decay_clock_start
-    if clock_start is not None and clock_start.tzinfo is None:
-        clock_start = clock_start.replace(tzinfo=timezone.utc)
-    return CellDismissalState(
-        grid_cell_id=row.grid_cell_id,
-        decay_clock_start=clock_start,
-        dismissal_timestamps=timestamps,
-    )
+    return row_to_cell_state(grid_cell_id, row)
 
 
 async def save_cell_state(state: CellDismissalState) -> None:

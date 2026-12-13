@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react'
+import React, { useState, useEffect, useRef } from 'react'
 import {
   evaluateAccompaniment,
   ACCOMPANIMENT_STATUS,
@@ -11,13 +11,18 @@ export default function TrustedCompanionPanel({
   onCompanionStateChange,
   patientConsent,
   onOpenConsentModal,
+  devSimulationEnabled = false,
+  canManageCompanion = true,
 }) {
   const [activeSession, setActiveSession] = useState(null)
+  const [createdInviteToken, setCreatedInviteToken] = useState(null)
   const [isLoading, setIsLoading] = useState(false)
   const [errorMsg, setErrorMsg] = useState(null)
   const [copiedLink, setCopiedLink] = useState(false)
   const [testSimulating, setTestSimulating] = useState(false)
   const [now, setNow] = useState(Date.now())
+  const companionUserRef = useRef((userId || '').trim())
+  const prevCompanionUserRef = useRef((userId || '').trim())
 
   // Keep timestamp age fresh
   useEffect(() => {
@@ -25,27 +30,38 @@ export default function TrustedCompanionPanel({
     return () => clearInterval(timer)
   }, [])
 
+  const consentPending = patientConsent === null
+  const isConsented = patientConsent == null ? true : patientConsent.isConsented !== false
+
   // Poll active session for selected patient
   const fetchActiveSession = async () => {
-    if (!userId || !userId.trim()) {
+    const trimmed = (userId || '').trim()
+    companionUserRef.current = trimmed
+    if (!trimmed || consentPending || !isConsented) {
       setActiveSession(null)
+      setCreatedInviteToken(null)
+      if (onCompanionStateChange) {
+        onCompanionStateChange(null)
+      }
       return
     }
 
     try {
-      const pLat = currentLocation?.lat
-      const pLng = currentLocation?.lng
-      let url = `/api/companion/sessions/active/${encodeURIComponent(userId.trim())}`
-      if (pLat != null && pLng != null) {
-        url += `?patient_lat=${pLat}&patient_lng=${pLng}`
-      }
+      const url = `/api/companion/sessions/active/${encodeURIComponent(trimmed)}`
 
       const res = await fetch(url)
+      if (companionUserRef.current !== trimmed) return
       if (res.ok) {
         const data = await res.json()
+        if (companionUserRef.current !== trimmed) return
         setActiveSession(data.active_session)
         if (onCompanionStateChange) {
           onCompanionStateChange(data.active_session)
+        }
+      } else if (res.status === 401 || res.status === 403 || res.status === 404) {
+        setActiveSession(null)
+        if (onCompanionStateChange) {
+          onCompanionStateChange(null)
         }
       }
     } catch (err) {
@@ -53,12 +69,22 @@ export default function TrustedCompanionPanel({
     }
   }
 
-  // Poll on mount and when userId or currentLocation changes
+  // Poll on mount and when userId changes; clear prior user's session immediately on switch
   useEffect(() => {
+    const trimmed = (userId || '').trim()
+    companionUserRef.current = trimmed
+    if (prevCompanionUserRef.current !== trimmed) {
+      prevCompanionUserRef.current = trimmed
+      setActiveSession(null)
+      setCreatedInviteToken(null)
+      if (onCompanionStateChange) {
+        onCompanionStateChange(null)
+      }
+    }
     fetchActiveSession()
     const pollTimer = setInterval(fetchActiveSession, 3000)
     return () => clearInterval(pollTimer)
-  }, [userId, currentLocation?.lat, currentLocation?.lng])
+  }, [userId, consentPending, isConsented])
 
   // Create temporary session
   const handleCreateSession = async () => {
@@ -82,6 +108,10 @@ export default function TrustedCompanionPanel({
         throw new Error(errData.detail || `Server returned ${res.status}`)
       }
 
+      const created = await res.json().catch(() => null)
+      if (created?.invite_token) {
+        setCreatedInviteToken(created.invite_token)
+      }
       await fetchActiveSession()
     } catch (err) {
       console.error('Failed to create companion session:', err)
@@ -98,13 +128,14 @@ export default function TrustedCompanionPanel({
     setErrorMsg(null)
 
     try {
-      const res = await fetch(`/api/companion/sessions/${activeSession.session_id}/end`, {
+      const res = await fetch(`/api/companion/sessions/${encodeURIComponent(activeSession.session_id)}/end`, {
         method: 'POST',
       })
       if (!res.ok) {
         throw new Error(`Server returned ${res.status}`)
       }
       setActiveSession(null)
+      setCreatedInviteToken(null)
       if (onCompanionStateChange) {
         onCompanionStateChange(null)
       }
@@ -116,8 +147,8 @@ export default function TrustedCompanionPanel({
     }
   }
 
-  // Build full invite URL
-  const inviteToken = activeSession?.invite_token
+  // Build full invite URL (from one-time creation response)
+  const inviteToken = activeSession?.invite_token || createdInviteToken
   const inviteUrl = inviteToken
     ? `${window.location.origin}/?companion_invite=${encodeURIComponent(inviteToken)}`
     : ''
@@ -192,10 +223,13 @@ export default function TrustedCompanionPanel({
     setTestSimulating(true)
     try {
       // First ensure consent is recorded if still pending
-      if (!activeSession.consent_granted) {
-        await fetch(`/api/companion/invite/${inviteToken}/consent`, {
+      if (!activeSession.consent_granted && inviteToken) {
+        await fetch('/api/companion/invite/consent', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Companion-Token': inviteToken,
+          },
           body: JSON.stringify({ granted: true, companion_alias: 'Trusted Companion' }),
         })
       }
@@ -207,7 +241,7 @@ export default function TrustedCompanionPanel({
       const compLat = pLat + latOffset
       const compLng = pLng
 
-      await fetch(`/api/companion/sessions/${activeSession.session_id}/location`, {
+      await fetch(`/api/companion/sessions/${encodeURIComponent(activeSession.session_id)}/location`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -301,14 +335,16 @@ export default function TrustedCompanionPanel({
                 <span className="privacy-pill">✓ Companion Can Stop Anytime</span>
               </div>
             </div>
-            <button
-              type="button"
-              className="companion-btn companion-btn-primary"
-              onClick={handleCreateSession}
-              disabled={isLoading || !userId}
-            >
-              {isLoading ? 'Generating Invitation...' : '➕ Start Companion Session & Invite Friend'}
-            </button>
+            {canManageCompanion && (
+              <button
+                type="button"
+                className="companion-btn companion-btn-primary"
+                onClick={handleCreateSession}
+                disabled={isLoading || !userId}
+              >
+                {isLoading ? 'Generating Invitation...' : '➕ Start Companion Session & Invite Friend'}
+              </button>
+            )}
           </div>
         )}
 
@@ -346,23 +382,27 @@ export default function TrustedCompanionPanel({
             </div>
 
             <div className="pending-actions-row">
-              <button
-                type="button"
-                className="companion-btn companion-btn-sim"
-                onClick={() => handleTransmitTestLocation(15)}
-                disabled={testSimulating}
-                title="Simulate companion accepting invitation and sending live GPS fix near patient"
-              >
-                {testSimulating ? 'Simulating...' : '🧪 Simulate Companion Joining (Dev Test)'}
-              </button>
-              <button
-                type="button"
-                className="companion-btn companion-btn-danger"
-                onClick={handleEndSession}
-                disabled={isLoading}
-              >
-                Cancel Session
-              </button>
+              {devSimulationEnabled && (
+                <button
+                  type="button"
+                  className="companion-btn companion-btn-sim"
+                  onClick={() => handleTransmitTestLocation(15)}
+                  disabled={testSimulating}
+                  title="Simulate companion accepting invitation and sending live GPS fix near patient"
+                >
+                  {testSimulating ? 'Simulating...' : '🧪 Simulate Companion Joining (Dev Test)'}
+                </button>
+              )}
+              {canManageCompanion && (
+                <button
+                  type="button"
+                  className="companion-btn companion-btn-danger"
+                  onClick={handleEndSession}
+                  disabled={isLoading}
+                >
+                  Cancel Session
+                </button>
+              )}
             </div>
           </div>
         )}
@@ -451,54 +491,64 @@ export default function TrustedCompanionPanel({
               </div>
             </div>
 
-            {/* Simulated Companion Walking Demonstration Controls (Requirement 1-2) */}
-            <div className="companion-sim-block" style={{ marginTop: '14px', padding: '10px 12px', background: 'rgba(255, 255, 255, 0.65)', border: '1px solid rgba(0, 0, 0, 0.08)', borderRadius: '10px' }}>
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '6px' }}>
-                <span style={{ fontSize: '12px', fontWeight: 600, color: '#1e293b' }}>
-                  🧪 Companion Walking Simulation (Dev Test)
-                </span>
-                <span style={{ fontSize: '10px', background: 'rgba(0, 0, 0, 0.05)', padding: '1px 5px', borderRadius: '4px', color: '#64748b' }}>
-                  [Simulated Data]
-                </span>
+            {/* Simulated Companion Walking Demonstration Controls (Requirement 1-2, dev-only) */}
+            {(devSimulationEnabled || canManageCompanion) && (
+              <div className="companion-sim-block" style={{ marginTop: '14px', padding: '10px 12px', background: 'rgba(255, 255, 255, 0.65)', border: '1px solid rgba(0, 0, 0, 0.08)', borderRadius: '10px' }}>
+                {devSimulationEnabled && (
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '6px' }}>
+                    <span style={{ fontSize: '12px', fontWeight: 600, color: '#1e293b' }}>
+                      🧪 Companion Walking Simulation (Dev Test)
+                    </span>
+                    <span style={{ fontSize: '10px', background: 'rgba(0, 0, 0, 0.05)', padding: '1px 5px', borderRadius: '4px', color: '#64748b' }}>
+                      [Simulated Data]
+                    </span>
+                  </div>
+                )}
+                <div className="active-actions-row" style={{ gap: '6px' }}>
+                  {devSimulationEnabled && (
+                    <>
+                      <button
+                        type="button"
+                        className="companion-btn companion-btn-sim-quick"
+                        onClick={() => handleSimulateStep('WALKING_TOGETHER')}
+                        disabled={testSimulating}
+                        title="Simulate independent parallel trajectory alongside patient (<10m)"
+                      >
+                        🚶‍♂️ Walk Together (&lt;10m)
+                      </button>
+                      <button
+                        type="button"
+                        className="companion-btn companion-btn-sim-quick"
+                        onClick={() => handleSimulateStep('SEPARATING')}
+                        disabled={testSimulating}
+                        title="Simulate companion diverging beyond 50m (step 1 -> Pending, step 2 -> Separated)"
+                      >
+                        ↗️ Separate (&gt;50m)
+                      </button>
+                      <button
+                        type="button"
+                        className="companion-btn companion-btn-sim-quick"
+                        onClick={() => handleSimulateStep('REJOINING')}
+                        disabled={testSimulating}
+                        title="Simulate companion rejoining patient (<10m auto-resolves alert)"
+                      >
+                        🤝 Rejoin (&lt;10m)
+                      </button>
+                    </>
+                  )}
+                  {canManageCompanion && (
+                    <button
+                      type="button"
+                      className="companion-btn companion-btn-danger"
+                      onClick={handleEndSession}
+                      disabled={isLoading}
+                    >
+                      End Session
+                    </button>
+                  )}
+                </div>
               </div>
-              <div className="active-actions-row" style={{ gap: '6px' }}>
-                <button
-                  type="button"
-                  className="companion-btn companion-btn-sim-quick"
-                  onClick={() => handleSimulateStep('WALKING_TOGETHER')}
-                  disabled={testSimulating}
-                  title="Simulate independent parallel trajectory alongside patient (<10m)"
-                >
-                  🚶‍♂️ Walk Together (&lt;10m)
-                </button>
-                <button
-                  type="button"
-                  className="companion-btn companion-btn-sim-quick"
-                  onClick={() => handleSimulateStep('SEPARATING')}
-                  disabled={testSimulating}
-                  title="Simulate companion diverging beyond 50m (step 1 -> Pending, step 2 -> Separated)"
-                >
-                  ↗️ Separate (&gt;50m)
-                </button>
-                <button
-                  type="button"
-                  className="companion-btn companion-btn-sim-quick"
-                  onClick={() => handleSimulateStep('REJOINING')}
-                  disabled={testSimulating}
-                  title="Simulate companion rejoining patient (<10m auto-resolves alert)"
-                >
-                  🤝 Rejoin (&lt;10m)
-                </button>
-                <button
-                  type="button"
-                  className="companion-btn companion-btn-danger"
-                  onClick={handleEndSession}
-                  disabled={isLoading}
-                >
-                  End Session
-                </button>
-              </div>
-            </div>
+            )}
           </div>
         )}
       </div>

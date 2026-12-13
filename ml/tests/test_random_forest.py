@@ -22,6 +22,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+from ml.src.decision import EvaluationStatus
 from ml.src.inference import InferenceConfig, RiskInferenceEngine
 from ml.src.improved_pipeline import EXTENDED_FEATURE_NAMES
 
@@ -221,7 +222,7 @@ def test_rf_streaming_telemetry_integration(rf_engine):
     base_lat = 37.7749
     base_lon = -122.4194
 
-    out = None
+    results = []
     for i in range(15):
         payload = {
             "user_id": user_id,
@@ -243,14 +244,25 @@ def test_rf_streaming_telemetry_integration(rf_engine):
                 "timestamp": f"2026-10-10T15:{i * 10 // 60:02d}:{i * 10 % 60:02d}Z",
             },
         }
-        res = rf_engine.predict_telemetry_reading(payload)
-        if res.get("evaluation_status") == "EVALUATED":
-            out = res
-            break
+        results.append(rf_engine.predict_telemetry_reading(payload))
 
-    # If buffer triggered evaluation, verify the output structure
-    if out is not None:
-        assert "risk_score" in out
-        assert 0.0 <= out["risk_score"] <= 100.0
-        assert "calibrated_probability" in out
-        assert out["evaluation_status"] == "EVALUATED"
+    for acc_out in results[:12]:
+        assert acc_out["evaluation_status"] == EvaluationStatus.ACCUMULATING_WINDOW.value
+        assert acc_out["is_fresh_evaluation"] is False
+        assert acc_out["is_carried_forward"] is False
+        assert acc_out["trigger_state"]["calibrated_probability"] is None
+
+    eval_out = results[12]
+    assert eval_out["evaluation_status"] == EvaluationStatus.WINDOW_EVALUATED.value
+    assert eval_out["is_fresh_evaluation"] is True
+    assert eval_out["is_carried_forward"] is False
+    assert 0.0 <= eval_out["risk_score"] <= 100.0
+    assert eval_out["trigger_state"]["calibrated_probability"] is not None
+
+    for cf_out in results[13:]:
+        assert cf_out["evaluation_status"] == EvaluationStatus.CARRIED_FORWARD.value
+        assert cf_out["is_fresh_evaluation"] is False
+        assert cf_out["is_carried_forward"] is True
+        assert cf_out["source_window_id"] == eval_out["source_window_id"]
+        assert cf_out["evaluation_timestamp"] == eval_out["evaluation_timestamp"]
+        assert cf_out["timestamp"] != eval_out["evaluation_timestamp"]

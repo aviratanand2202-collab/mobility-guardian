@@ -2,6 +2,23 @@ import React, { useState, useEffect } from 'react'
 import MapPanel from '../MapPanel'
 import TrustedCompanionPanel from '../companion/TrustedCompanionPanel'
 import PatientConsentModal from './PatientConsentModal'
+import SavedPlacesPanel from './SavedPlacesPanel'
+import DailySummaryPanel from './DailySummaryPanel'
+import CaregiverTeamGroupsPanel from './CaregiverTeamGroupsPanel'
+import PatientCareProfilePanel from './PatientCareProfilePanel'
+import DeviceManagementPanel from './DeviceManagementPanel'
+import MedicationCarePanel from './MedicationCarePanel'
+import DischargeTasksPanel from './DischargeTasksPanel'
+import DailyCareLogPanel from './DailyCareLogPanel'
+import PatientLocationSenderPanel from './PatientLocationSenderPanel'
+import PatientFamilyInvitesPanel from '../family/PatientFamilyInvitesPanel'
+import { getRelationshipIcon } from '../family/familyUtils'
+import { getSafeZoneCategoryMeta } from './safeZoneCategories'
+import { resolveHeartbeatDisplay } from './wearableDisplayUtils'
+import {
+  WEARABLE_FRESHNESS_TIMEOUT_SEC,
+  resolveLocationReliability,
+} from '../mlEvaluationStatus'
 
 function getRelativeTime(timestamp, currentTime) {
   if (!timestamp) return '-'
@@ -42,8 +59,23 @@ export default function CaregiverDashboard({
   latestWearable = null,
   safeZones = [],
   refreshSafeZones = null,
+  devSimulationEnabled = false,
+  caregiverAccessLevel = 'primary_guardian',
+  assignedPatients = [],
+  userRole = 'caregiver',
   onSwitchToTechnical,
+  onBackToFamily = null,
+  autoOpenConsentFor = null,
+  onClearAutoOpenConsent = null,
+  pendingFamilyInviteToken = null,
+  onClearPendingFamilyInviteToken = null,
+  onConsentUpdated = null,
 }) {
+  const canManageConsent = userRole === 'caregiver' && caregiverAccessLevel === 'primary_guardian'
+  const canManageSafety = userRole === 'legacy_dev' || canManageConsent
+  const canDismissAlerts = userRole !== 'patient'
+  const canEscalateAlerts = userRole === 'legacy_dev' || canManageConsent
+  const canTriggerSos = userRole === 'patient' || userRole === 'caregiver' || userRole === 'legacy_dev'
   const [inputUserId, setInputUserId] = useState(userId)
   const [now, setNow] = useState(Date.now())
 
@@ -51,31 +83,59 @@ export default function CaregiverDashboard({
     setInputUserId(userId)
   }, [userId])
   const [mapActionTrigger, setMapActionTrigger] = useState(null)
+  const [zonePickerMode, setZonePickerMode] = useState(null)
+  const [zoneDraft, setZoneDraft] = useState(null)
+  const [isEditingSafeZone, setIsEditingSafeZone] = useState(false)
+  const [pickedLocation, setPickedLocation] = useState(null)
   const [dismissingIds, setDismissingIds] = useState(new Set())
+  const [acknowledgingIds, setAcknowledgingIds] = useState(new Set())
+  const [escalatingIds, setEscalatingIds] = useState(new Set())
   const [dismissErrors, setDismissErrors] = useState({})
   const [recalibrationPrompt, setRecalibrationPrompt] = useState(null)
+  const [alertFilter, setAlertFilter] = useState('all')
+  const [sosSubmitting, setSosSubmitting] = useState(false)
+  const [sosFeedback, setSosFeedback] = useState(null)
   const [expandedFeatureIndices, setExpandedFeatureIndices] = useState(new Set())
   const [expandedAlertIds, setExpandedAlertIds] = useState(new Set())
   const [activeCompanion, setActiveCompanion] = useState(null)
+  const [activeLiveGroup, setActiveLiveGroup] = useState(null)
+  const [liveGroupSnapshot, setLiveGroupSnapshot] = useState(null)
+  const liveGroupReqRef = React.useRef('')
   const [patientConsent, setPatientConsent] = useState(null)
   const [consentLoading, setConsentLoading] = useState(false)
   const [showConsentModal, setShowConsentModal] = useState(false)
+  const [familySwitcherMembers, setFamilySwitcherMembers] = useState([])
+  const [patientDevices, setPatientDevices] = useState([])
+  const [devicesLoading, setDevicesLoading] = useState(false)
+  const [devicesFetchError, setDevicesFetchError] = useState(false)
+  const [careProfile, setCareProfile] = useState(null)
+  const [resolvingIds, setResolvingIds] = useState(new Set())
+  const [revokingConsent, setRevokingConsent] = useState(false)
+  const consentRequestUserRef = React.useRef((userId || '').trim())
+  const deviceRequestUserRef = React.useRef((userId || '').trim())
 
   // Fetch patient consent record per §2.7
   const fetchPatientConsent = async (targetId) => {
-    if (!targetId || !targetId.trim()) {
+    const trimmed = (targetId || '').trim()
+    consentRequestUserRef.current = trimmed
+    if (!trimmed) {
       setPatientConsent(null)
       return
     }
     setConsentLoading(true)
     try {
       const res = await fetch(`/api/consent/${encodeURIComponent(targetId.trim())}`)
+      if (consentRequestUserRef.current !== trimmed) return
       if (res.ok) {
         const data = await res.json()
+        if (consentRequestUserRef.current !== trimmed) return
         if (data.status === 'not_found') {
           setPatientConsent({ isConsented: false, record: null })
         } else if (data.guardian_consent?.granted) {
-          setPatientConsent({ isConsented: true, record: data })
+          const isFull = data.end_user_consent_applicable
+            ? Boolean(data.end_user_consent?.granted)
+            : true
+          setPatientConsent({ isConsented: isFull, record: data })
         } else {
           setPatientConsent({ isConsented: false, record: data })
         }
@@ -83,20 +143,161 @@ export default function CaregiverDashboard({
         setPatientConsent({ isConsented: false, record: null })
       }
     } catch (err) {
+      if (consentRequestUserRef.current !== trimmed) return
       console.warn('Failed to fetch patient consent:', err)
       setPatientConsent({ isConsented: false, record: null })
     } finally {
-      setConsentLoading(false)
+      if (consentRequestUserRef.current === trimmed) {
+        setConsentLoading(false)
+      }
+    }
+  }
+
+  // Fetch registered telemetry devices & server-side last_seen_at freshness
+  const fetchPatientDevices = async (targetId) => {
+    const trimmed = (targetId || '').trim()
+    deviceRequestUserRef.current = trimmed
+    if (!trimmed) {
+      setPatientDevices([])
+      setDevicesFetchError(false)
+      return
+    }
+    setDevicesLoading(true)
+    setDevicesFetchError(false)
+    try {
+      const res = await fetch(`/api/auth/devices/${encodeURIComponent(trimmed)}`)
+      if (deviceRequestUserRef.current !== trimmed) return
+      if (res.ok) {
+        const data = await res.json()
+        if (deviceRequestUserRef.current !== trimmed) return
+        setPatientDevices(Array.isArray(data) ? data : [])
+        setDevicesFetchError(false)
+      } else {
+        setPatientDevices([])
+        setDevicesFetchError(true)
+      }
+    } catch {
+      if (deviceRequestUserRef.current !== trimmed) return
+      setPatientDevices([])
+      setDevicesFetchError(true)
+    } finally {
+      if (deviceRequestUserRef.current === trimmed) {
+        setDevicesLoading(false)
+      }
     }
   }
 
   useEffect(() => {
+    if (
+      autoOpenConsentFor &&
+      autoOpenConsentFor === (userId || '').trim() &&
+      canManageConsent
+    ) {
+      setShowConsentModal(true)
+      if (typeof onClearAutoOpenConsent === 'function') {
+        onClearAutoOpenConsent()
+      }
+    }
+  }, [autoOpenConsentFor, userId, canManageConsent, onClearAutoOpenConsent])
+
+  useEffect(() => {
+    if (userRole === 'patient') {
+      setFamilySwitcherMembers([])
+      return undefined
+    }
+    let cancelled = false
+    fetch('/api/family/overview')
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (!cancelled && Array.isArray(data?.members)) {
+          setFamilySwitcherMembers(data.members)
+        }
+      })
+      .catch(() => {})
+    return () => {
+      cancelled = true
+    }
+  }, [userId, assignedPatients.length, userRole])
+
+  useEffect(() => {
+    setPatientConsent(null)
+    setPatientDevices([])
+    setDevicesFetchError(false)
+    setSosFeedback(null)
+    setActiveLiveGroup(null)
+    setLiveGroupSnapshot(null)
+    liveGroupReqRef.current = ''
     fetchPatientConsent(userId)
+    fetchPatientDevices(userId)
   }, [userId])
 
+  useEffect(() => {
+    const groupId = activeLiveGroup?.group_id || ''
+    const isConsentMissing = patientConsent != null && patientConsent.isConsented === false
+    if (!groupId || isConsentMissing) {
+      liveGroupReqRef.current = ''
+      setLiveGroupSnapshot(null)
+      if (isConsentMissing && activeLiveGroup) {
+        setActiveLiveGroup(null)
+      }
+      return undefined
+    }
+    const reqKey = `${(userId || '').trim()}:${groupId}`
+    liveGroupReqRef.current = reqKey
+    let cancelled = false
+
+    const pollLiveGroup = async () => {
+      try {
+        const res = await fetch(`/api/groups/${encodeURIComponent(groupId)}/live`)
+        if (cancelled || liveGroupReqRef.current !== reqKey) return
+        if (res.ok) {
+          const data = await res.json()
+          if (!cancelled && liveGroupReqRef.current === reqKey) {
+            setLiveGroupSnapshot(data)
+          }
+        } else if (res.status === 401 || res.status === 403 || res.status === 404) {
+          setActiveLiveGroup(null)
+          setLiveGroupSnapshot(null)
+        }
+      } catch {
+        // Keep last valid snapshot if transient network error during poll
+      }
+    }
+
+    pollLiveGroup()
+    const timer = setInterval(pollLiveGroup, 3000)
+    return () => {
+      cancelled = true
+      clearInterval(timer)
+    }
+  }, [activeLiveGroup, userId, patientConsent])
+
+  useEffect(() => {
+    if (!isConnected || !(userId || '').trim()) return undefined
+    const timer = setInterval(() => {
+      fetchPatientDevices(userId)
+    }, 30000)
+    return () => clearInterval(timer)
+  }, [isConnected, userId])
+
+  useEffect(() => {
+    if (patientStatus?.isConsented === false) {
+      setPatientConsent((prev) => ({
+        isConsented: false,
+        record: prev?.record || null,
+      }))
+    }
+  }, [patientStatus?.isConsented])
+
   const handleConsentRecorded = (record) => {
-    setPatientConsent({ isConsented: true, record })
+    const isFull = Boolean(record?.guardian_consent?.granted) && (
+      record?.end_user_consent_applicable ? Boolean(record?.end_user_consent?.granted) : true
+    )
+    setPatientConsent({ isConsented: isFull, record })
     fetchPatientConsent(userId)
+    if (typeof onConsentUpdated === 'function') {
+      onConsentUpdated(record)
+    }
   }
 
   const toggleFeatureExpand = (idx) => {
@@ -161,51 +362,39 @@ export default function CaregiverDashboard({
   const isLiveTelemetryFresh = isRiskOnline && latestRisk != null && !isTelemetryStale
 
   // Patient Heartbeat Biometrics derivation & Provenance Tracking
-  const activeWearable = latestWearable || effectiveRisk?.wearable_metrics || null
-  const heartRateBpm = activeWearable?.heart_rate_bpm ?? null
-  const wearState = activeWearable?.wear_state || 'UNKNOWN'
-  const isHrStale = activeWearable?.is_stale || false
+  const isConsentWithheld = patientConsent?.isConsented === false || patientStatus?.isConsented === false
+  const activeWearable = isConsentWithheld ? null : (latestWearable || effectiveRisk?.wearable_metrics || null)
+  const wearableTsMs = activeWearable?.timestamp ? Date.parse(activeWearable.timestamp) : NaN
+  const rawAge = Number.isFinite(wearableTsMs)
+    ? Math.max(0, Math.floor((now - wearableTsMs) / 1000))
+    : (activeWearable?.age_seconds != null ? activeWearable.age_seconds : null)
+  const freshnessTimeoutSec =
+    Number(activeWearable?.freshness_timeout_sec) > 0
+      ? Number(activeWearable.freshness_timeout_sec)
+      : WEARABLE_FRESHNESS_TIMEOUT_SEC
+  const isHrStale =
+    !Number.isFinite(wearableTsMs) ||
+    Boolean(activeWearable?.is_stale) ||
+    (rawAge != null && rawAge > freshnessTimeoutSec)
   const hrEvidence = activeWearable?.evidence || effectiveRisk?.ml_evaluation?.heart_rate_evidence || null
-  const sensorStatus = activeWearable?.sensor_status || 'UNKNOWN'
+  const hbDisplay = resolveHeartbeatDisplay({
+    activeWearable,
+    heartRateEvidence: hrEvidence,
+    isRiskOnline,
+    isRiskConnecting,
+    isAwaitingTelemetry,
+    isConsentWithheld,
+    nowMs: now,
+  })
+  const heartRateBpm = hbDisplay.bpm
+  const wearState = hbDisplay.wearState
+  const sensorStatus = hbDisplay.sensorStatus
   const isSimulated = sensorStatus === 'SIMULATED_TEST_STREAM'
-  const isHardware = sensorStatus === 'BLE_WEARABLE_DEVICE' || sensorStatus === 'HARDWARE'
-  const provenanceLabel = isSimulated ? 'Simulated Stream' : isHardware ? 'Hardware Wearable' : 'Wearable'
-
-  let hrValueDisplay = 'Unavailable'
-  let hrHintDisplay = 'No wearable telemetry received'
-
-  if (!isRiskOnline && !hasHistoricalOnly) {
-    hrValueDisplay = 'Stream Offline'
-    hrHintDisplay = 'Biometric stream disconnected'
-  } else if (heartRateBpm != null) {
-    const rawAge = activeWearable?.age_seconds != null
-      ? activeWearable.age_seconds
-      : (activeWearable?.timestamp ? Math.max(0, Math.floor((now - new Date(activeWearable.timestamp).getTime()) / 1000)) : null)
-    const ageText = rawAge != null ? (rawAge < 10 ? 'Fresh' : rawAge < 60 ? `${Math.round(rawAge)}s ago` : `${Math.floor(rawAge / 60)}m ago`) : 'Fresh'
-    const provSuffix = isSimulated ? ' (Simulated)' : isHardware ? ' (Live Hardware)' : ' (Live)'
-
-    if (wearState === 'OFF_WRIST') {
-      hrValueDisplay = `${heartRateBpm} BPM (Off-wrist)`
-      hrHintDisplay = `Sensor off wrist · Baseline suspended · ${provenanceLabel}`
-    } else {
-      hrValueDisplay = `${heartRateBpm} BPM${provSuffix}`
-      if (isHrStale || (rawAge != null && rawAge > 60)) {
-        hrHintDisplay = `Stale reading (${ageText}) · ${isSimulated ? 'Simulated stream' : isHardware ? 'Hardware device' : 'Wearable'}`
-      } else if (hrEvidence?.response_pattern === 'ELEVATED_UNUSUAL_RESTING') {
-        hrHintDisplay = `⚠️ Unusual resting elevation (${ageText}) · ${provenanceLabel}`
-      } else if (hrEvidence?.response_pattern === 'EXERTION_CONCORDANT') {
-        hrHintDisplay = `⚡ Normal physical exertion (${ageText}) · ${provenanceLabel}`
-      } else {
-        hrHintDisplay = `Normal baseline (${ageText}) · ${isSimulated ? 'Simulated test stream' : isHardware ? 'Hardware sensor on wrist' : 'Wearable sensor on wrist'}`
-      }
-    }
-  } else if (isRiskConnecting) {
-    hrValueDisplay = 'Connecting...'
-    hrHintDisplay = 'Establishing biometric stream...'
-  } else if (isAwaitingTelemetry) {
-    hrValueDisplay = 'Awaiting Fix'
-    hrHintDisplay = 'Awaiting wearable sensor fix'
-  }
+  const isHardware = hbDisplay.isHardware
+  const provenanceLabel = hbDisplay.provenanceLabel
+  // Preserve '(Simulated)' / '(Live)' provenance and isHrStale contracts via resolveHeartbeatDisplay
+  const hrValueDisplay = isHrStale && hbDisplay.mode === 'live' ? `${heartRateBpm} BPM (Stale)` : hbDisplay.valueDisplay
+  const hrHintDisplay = hbDisplay.hintDisplay
   const telemetryAge = telemetryTimestamp ? getRelativeTime(telemetryTimestamp, now) : null
 
   const hasValidLocation = Boolean(
@@ -213,7 +402,22 @@ export default function CaregiverDashboard({
     (locationHistory && locationHistory.length > 0)
   )
 
-  const gpsAccuracy = effectiveRisk?.sensor_metrics?.horizontal_accuracy_m
+  const {
+    gpsAccuracy,
+    isSignalDegraded,
+    isAccuracyDegraded,
+    isLocationUnreliable,
+    geofenceStatus,
+  } = resolveLocationReliability(effectiveRisk)
+  const isGeofenceBreachActive = Boolean(
+    geofenceStatus === 'BREACH_ACTIVE' ||
+      alertMessages.some(
+        (a) =>
+          (a.status === 'PENDING' || a.status === 'ACKNOWLEDGED' || a.status === 'ESCALATED') &&
+          a.zone_id &&
+          a.zone_id.startsWith('zone_')
+      )
+  )
   const batteryPct = effectiveRisk?.sensor_metrics?.battery_pct
   const isBatteryAvailable = isRiskOnline && batteryPct != null
 
@@ -261,7 +465,16 @@ export default function CaregiverDashboard({
   const isSuspicious = riskTier === 'SUSPICIOUS'
   const isCritical = riskTier === 'CRITICAL'
 
-  if (isRiskOffline) {
+  if (patientConsent && patientConsent.isConsented === false) {
+    statusTitle = 'Monitoring Disabled · Consent Required'
+    statusDescription = 'Patient consent is not currently granted. Real-time tracking is paused and patient safety cannot be verified.'
+    statusBadgeClass = 'caregiver-badge-offline'
+    statusCardClass = 'caregiver-hero-offline'
+    statusIcon = '⚪'
+    actionTitle = 'CONSENT REQUIRED'
+    actionContent = 'Consent must be granted before monitoring and safety alerts can resume.'
+    isActionUrgent = true
+  } else if (isRiskOffline) {
     statusTitle = 'Monitoring Disconnected'
     statusDescription = 'Live telemetry stream is disconnected. Real-time safety status cannot be verified.'
     statusBadgeClass = 'caregiver-badge-offline'
@@ -290,22 +503,32 @@ export default function CaregiverDashboard({
     isActionUrgent = false
   } else if (hasHistoricalOnly) {
     const lastRecordedTime = effectiveRisk?.timestamp ? getRelativeTime(effectiveRisk.timestamp, now) : 'previously'
-    if (isQuiescent) {
-      statusTitle = 'Last Known: Stationary'
-      statusDescription = `Stationary or low activity when last reported (${lastRecordedTime}). Awaiting live telemetry fix.`
-      statusBadgeClass = 'caregiver-badge-quiescent'
-      statusCardClass = 'caregiver-hero-quiescent'
-      statusIcon = '🛡️'
-      actionTitle = 'HISTORICAL FIX'
-      actionContent = 'Last reported status was stationary. Awaiting live telemetry.'
+    if (isGeofenceBreachActive) {
+      statusTitle = 'Safe Zone Departure Active (Historical Fix)'
+      statusDescription = `A safe-zone departure was active when last recorded (${lastRecordedTime}). Awaiting live telemetry fix.`
+      statusBadgeClass = 'caregiver-badge-critical'
+      statusCardClass = 'caregiver-hero-critical'
+      statusIcon = '🚨'
+      qualitativeNotice = 'Active safe-zone departure; awaiting live telemetry confirmation.'
+      actionTitle = 'IMMEDIATE CHECK'
+      actionContent = `Verify status of ${personLabel}. Last recorded state showed safe-zone departure.`
+      isActionUrgent = true
+    } else if (isQuiescent) {
+      statusTitle = 'Last Known: Stationary (Awaiting Live Fix)'
+      statusDescription = `Stationary or low activity when last reported (${lastRecordedTime}). Live telemetry has not updated yet, so current safety cannot be verified.`
+      statusBadgeClass = 'caregiver-badge-waiting'
+      statusCardClass = 'caregiver-hero-waiting'
+      statusIcon = '📡'
+      actionTitle = 'AWAITING LIVE FIX · HISTORICAL ONLY'
+      actionContent = 'Last reported status was stationary. Standing by for live telemetry.'
     } else if (isNormalTransit) {
-      statusTitle = 'Last Known: Normal Pace'
-      statusDescription = `Moving at a steady pace when last reported (${lastRecordedTime}). Awaiting live telemetry fix.`
-      statusBadgeClass = 'caregiver-badge-normal'
-      statusCardClass = 'caregiver-hero-normal'
-      statusIcon = '🚶'
-      actionTitle = 'HISTORICAL FIX'
-      actionContent = 'Movement was steady when last reported. Awaiting live telemetry.'
+      statusTitle = 'Last Known: Normal Pace (Awaiting Live Fix)'
+      statusDescription = `Moving at a steady pace when last reported (${lastRecordedTime}). Live telemetry has not updated yet, so current safety cannot be verified.`
+      statusBadgeClass = 'caregiver-badge-waiting'
+      statusCardClass = 'caregiver-hero-waiting'
+      statusIcon = '📡'
+      actionTitle = 'AWAITING LIVE FIX · HISTORICAL ONLY'
+      actionContent = 'Movement was steady when last reported. Standing by for live telemetry.'
     } else if (isSuspicious) {
       statusTitle = 'Last Known: Unusual Movement'
       statusDescription = `Unusual movement was flagged when last reported (${lastRecordedTime}). Awaiting live telemetry fix.`
@@ -329,23 +552,33 @@ export default function CaregiverDashboard({
     }
   } else if (isTelemetryStale) {
     const staleRelativeTime = telemetryTimestamp ? getRelativeTime(telemetryTimestamp, now) : 'previously'
-    if (isQuiescent) {
-      statusTitle = 'Last Known: Stationary'
-      statusDescription = `Stationary or low activity when last reported (${staleRelativeTime}). Live telemetry is delayed or stale.`
-      statusBadgeClass = 'caregiver-badge-quiescent'
-      statusCardClass = 'caregiver-hero-quiescent'
-      statusIcon = '🛡️'
-      actionTitle = 'STANDBY / STALE GPS'
-      actionContent = `Telemetry delayed (${staleRelativeTime}). Standing by for updated telemetry fix.`
+    if (isGeofenceBreachActive) {
+      statusTitle = 'Safe Zone Departure Active (Telemetry Silent)'
+      statusDescription = `Safe-zone boundary breach was active before telemetry went silent (${staleRelativeTime}). Check on ${personLabel} immediately.`
+      statusBadgeClass = 'caregiver-badge-critical'
+      statusCardClass = 'caregiver-hero-critical'
+      statusIcon = '🚨'
+      qualitativeNotice = 'Active safe-zone departure with stale live telemetry.'
+      actionTitle = 'IMMEDIATE CHECK'
+      actionContent = `Check on ${personLabel} directly. Safe-zone departure active and telemetry is silent (${staleRelativeTime}).`
+      isActionUrgent = true
+    } else if (isQuiescent) {
+      statusTitle = 'Last Known: Stationary (Telemetry Silent)'
+      statusDescription = `Location & safety cannot be confirmed — live telemetry has been silent since ${staleRelativeTime} (last reported stationary).`
+      statusBadgeClass = 'caregiver-badge-suspicious'
+      statusCardClass = 'caregiver-hero-suspicious'
+      statusIcon = '📡'
+      actionTitle = 'LOCATION UNVERIFIED · TELEMETRY SILENT'
+      actionContent = `No live telemetry received (${staleRelativeTime}). Check device connectivity or call to confirm safety.`
       isActionUrgent = false
     } else if (isNormalTransit) {
-      statusTitle = 'Last Known: Normal Pace'
-      statusDescription = `Moving at a steady pace when last reported (${staleRelativeTime}). Live telemetry is delayed or stale.`
-      statusBadgeClass = 'caregiver-badge-normal'
-      statusCardClass = 'caregiver-hero-normal'
-      statusIcon = '🚶'
-      actionTitle = 'STANDBY / STALE GPS'
-      actionContent = `Telemetry delayed (${staleRelativeTime}). Standing by for updated telemetry fix.`
+      statusTitle = 'Last Known: Normal Pace (Telemetry Silent)'
+      statusDescription = `Location & safety cannot be confirmed — live telemetry has been silent since ${staleRelativeTime} (last reported moving normally).`
+      statusBadgeClass = 'caregiver-badge-suspicious'
+      statusCardClass = 'caregiver-hero-suspicious'
+      statusIcon = '📡'
+      actionTitle = 'LOCATION UNVERIFIED · TELEMETRY SILENT'
+      actionContent = `No live telemetry received (${staleRelativeTime}). Check device connectivity or call to confirm safety.`
       isActionUrgent = false
     } else if (isSuspicious) {
       statusTitle = 'Last Known: Unusual Movement'
@@ -370,7 +603,55 @@ export default function CaregiverDashboard({
     }
   } else {
     // Live telemetry actively streaming
-    if (isQuiescent) {
+    if (isLocationUnreliable) {
+      if (isCritical) {
+        statusTitle = 'Attention Recommended · Location Unverified'
+        statusDescription = 'High-risk movement flagged, and GPS coordinates are degraded or inaccurate (>25m). Check directly without relying on geofence verification.'
+        statusBadgeClass = 'caregiver-badge-critical'
+        statusCardClass = 'caregiver-hero-critical'
+        statusIcon = '🚨'
+        qualitativeNotice = 'GPS degraded/inaccurate; safe-zone verification paused.'
+        actionTitle = 'IMMEDIATE CHECK'
+        actionContent = `Prompt verification recommended. GPS is unreliable; check on ${personLabel} directly.`
+        isActionUrgent = true
+      } else if (isSuspicious) {
+        statusTitle = isSignalDegraded ? 'Unusual Activity · GPS Degraded (PDR)' : 'Unusual Activity · Location Unverified'
+        statusDescription = isSignalDegraded
+          ? 'Unusual movement or untracked displacement reported under degraded GPS signal. Safe-zone verification is paused.'
+          : 'Unusual movement reported while GPS accuracy exceeds 25m. Location cannot be reliably verified.'
+        statusBadgeClass = 'caregiver-badge-suspicious'
+        statusCardClass = 'caregiver-hero-suspicious'
+        statusIcon = '⚠️'
+        qualitativeNotice = 'GPS degraded/inaccurate; safe-zone verification paused.'
+        actionTitle = 'VERIFY LOCATION'
+        actionContent = `Check on ${personLabel} directly. GPS coordinates cannot currently verify safe-zone boundaries.`
+        isActionUrgent = true
+      } else {
+        statusTitle = isSignalDegraded
+          ? 'GPS Signal Degraded (Indoor / PDR Fallback)'
+          : 'Location Unverified (Low GPS Accuracy)'
+        statusDescription = isSignalDegraded
+          ? 'Device is operating in GPS-degraded PDR fallback mode. Safe-zone boundary verification is paused; low motion does not confirm location safety.'
+          : `GPS horizontal error (±${gpsAccuracy?.toFixed(1) || '>25'}m) exceeds the 25m boundary threshold. Safe-zone verification is paused.`
+        statusBadgeClass = 'caregiver-badge-suspicious'
+        statusCardClass = 'caregiver-hero-suspicious'
+        statusIcon = '📡'
+        qualitativeNotice = 'Location unverified: safe-zone status cannot be confirmed until reliable GPS resumes.'
+        actionTitle = 'LOCATION UNVERIFIED'
+        actionContent = `Safe-zone boundary checks for ${personLabel} are paused due to unreliable GPS. Standing by for clear fix.`
+        isActionUrgent = false
+      }
+    } else if (isGeofenceBreachActive) {
+      statusTitle = 'Safe Zone Departure Active'
+      statusDescription = `Monitored person is outside designated safe zone boundaries.${isCritical || isSuspicious ? ' Elevated movement pattern also flagged.' : ''}`
+      statusBadgeClass = 'caregiver-badge-critical'
+      statusCardClass = 'caregiver-hero-critical'
+      statusIcon = '🚨'
+      qualitativeNotice = 'Safe-zone departure confirmed. Check on the monitored person directly.'
+      actionTitle = 'IMMEDIATE CHECK'
+      actionContent = `Prompt verification recommended. Check on ${personLabel} outside safe zone.`
+      isActionUrgent = true
+    } else if (isQuiescent) {
       statusTitle = 'Stationary / Low Activity'
       statusDescription = 'Low motion observed in recent window. Note: stationary state does not verify overall safety.'
       statusBadgeClass = 'caregiver-badge-quiescent'
@@ -409,10 +690,17 @@ export default function CaregiverDashboard({
     }
   }
 
-  // Separate active (PENDING) and historical/dismissed (DISMISSED_SAFE) alert counts
+  // Separate active (PENDING / ACKNOWLEDGED / ESCALATED) and historical alerts
   const pendingAlerts = alertMessages.filter((a) => a.status === 'PENDING')
   const pendingCount = pendingAlerts.length
+  const activeAlerts = alertMessages.filter(
+    (a) => a.status === 'PENDING' || a.status === 'ACKNOWLEDGED' || a.status === 'ESCALATED'
+  )
+  const activeAlertCount = activeAlerts.length
   const dismissedCount = alertMessages.filter((a) => a.status === 'DISMISSED_SAFE').length
+  const historyAlertCount = alertMessages.filter(
+    (a) => a.status === 'DISMISSED_SAFE' || a.status === 'AUTO_RESOLVED' || a.status === 'RESOLVED'
+  ).length
 
   // Truthful Alert Empty-State Presentation per Safety Correction
   let emptyAlertTitle = 'No Active Alerts Recorded'
@@ -501,13 +789,221 @@ export default function CaregiverDashboard({
     emptyAlertIcon = '🛡️'
   }
 
+  // Registered device health summary (derived from server /api/auth/devices records, never fabricated)
+  const activeDevices = patientDevices.filter((d) => d.status === 'ACTIVE')
+  const revokedDevices = patientDevices.filter((d) => d.status !== 'ACTIVE')
+  const primaryDevice = activeDevices[0] || null
+  const primaryDeviceSeenMs = primaryDevice?.last_seen_at ? new Date(primaryDevice.last_seen_at).getTime() : NaN
+  const primaryDeviceSeenAgeSec = Number.isFinite(primaryDeviceSeenMs)
+    ? Math.max(0, Math.floor((now - primaryDeviceSeenMs) / 1000))
+    : null
+  const isPrimaryDeviceSeenFresh = primaryDeviceSeenAgeSec != null && primaryDeviceSeenAgeSec <= 45
+
   // Explainability top features in plain language (no raw SHAP decimals)
   const topFeatures = activeRisk?.explainability?.top_features || []
+
+  const isActionBusy = (alertId) =>
+    acknowledgingIds.has(alertId) ||
+    escalatingIds.has(alertId) ||
+    dismissingIds.has(alertId) ||
+    resolvingIds.has(alertId)
+
+  const handleResolve = async (alert) => {
+    const alertId = alert.alert_id
+    if (!alertId || isActionBusy(alertId)) return
+    setResolvingIds((prev) => new Set(prev).add(alertId))
+    try {
+      const res = await fetch(`/api/alerts/${encodeURIComponent(alertId)}/resolve`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ resolution_notes: 'Resolved by caregiver in Caregiver View' }),
+      })
+      const data = await res.json().catch(() => ({}))
+      if (!res.ok) {
+        throw new Error(data.detail || `HTTP ${res.status}`)
+      }
+      if (handleAlertUpdate && data.alert) {
+        handleAlertUpdate(alertId, { ...data.alert, isOptimistic: false })
+      }
+    } catch (err) {
+      setDismissErrors((prev) => ({
+        ...prev,
+        [alertId]: `Unable to resolve alert: ${err.message}`,
+      }))
+    } finally {
+      setResolvingIds((prev) => {
+        const next = new Set(prev)
+        next.delete(alertId)
+        return next
+      })
+    }
+  }
+
+  const handleRevokeTelemetryConsent = async () => {
+    const trimmed = (userId || '').trim()
+    if (!trimmed || revokingConsent) return
+    setRevokingConsent(true)
+    try {
+      const res = await fetch('/api/consent/revoke', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ user_id: trimmed, scope: 'telemetry' }),
+      })
+      if (res.ok) {
+        setPatientConsent((prev) => ({
+          ...(prev || {}),
+          isConsented: false,
+        }))
+      }
+    } finally {
+      setRevokingConsent(false)
+    }
+  }
+
+  // Acknowledge / Escalate / SOS / Dismissal flows
+  const handleAcknowledge = async (alert) => {
+    const alertId = alert.alert_id
+    if (!alertId || isActionBusy(alertId)) return
+
+    setDismissErrors((prev) => {
+      const next = { ...prev }
+      delete next[alertId]
+      return next
+    })
+
+    const previousStatus = alert.status
+    setAcknowledgingIds((prev) => new Set(prev).add(alertId))
+    handleAlertUpdate(alertId, { status: 'ACKNOWLEDGED', isOptimistic: true })
+
+    try {
+      const res = await fetch(`/api/alerts/${alertId}/acknowledge`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+      })
+      const data = await res.json().catch(() => ({}))
+      if (!res.ok) {
+        if (res.status === 409 && fetchAlerts) {
+          fetchAlerts(userId)
+        }
+        throw new Error(data.detail || `HTTP ${res.status}: ${res.statusText}`)
+      }
+      handleAlertUpdate(alertId, {
+        status: data.alert?.status || 'ACKNOWLEDGED',
+        acknowledged_at: data.acknowledged_at ?? data.alert?.acknowledged_at ?? new Date().toISOString(),
+        acknowledged_by: data.acknowledged_by ?? data.alert?.acknowledged_by ?? null,
+        isOptimistic: false,
+      })
+    } catch (err) {
+      handleAlertUpdate(alertId, { status: previousStatus, isOptimistic: false })
+      setDismissErrors((prev) => ({
+        ...prev,
+        [alertId]: `Unable to acknowledge alert: ${err.message}`,
+      }))
+    } finally {
+      setAcknowledgingIds((prev) => {
+        const next = new Set(prev)
+        next.delete(alertId)
+        return next
+      })
+    }
+  }
+
+  const handleEscalate = async (alert) => {
+    const alertId = alert.alert_id
+    if (!alertId || isActionBusy(alertId)) return
+
+    setDismissErrors((prev) => {
+      const next = { ...prev }
+      delete next[alertId]
+      return next
+    })
+
+    const previousStatus = alert.status
+    const previousTier = alert.alert_tier
+    setEscalatingIds((prev) => new Set(prev).add(alertId))
+    handleAlertUpdate(alertId, { status: 'ESCALATED', alert_tier: 3, isOptimistic: true })
+
+    try {
+      const res = await fetch(`/api/alerts/${alertId}/escalate`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      })
+      const data = await res.json().catch(() => ({}))
+      if (!res.ok) {
+        if (res.status === 409 && fetchAlerts) {
+          fetchAlerts(userId)
+        }
+        throw new Error(data.detail || `HTTP ${res.status}: ${res.statusText}`)
+      }
+      handleAlertUpdate(alertId, {
+        status: data.alert?.status || 'ESCALATED',
+        alert_tier: data.alert?.alert_tier || 3,
+        escalated_at: data.escalated_at ?? data.alert?.escalated_at ?? new Date().toISOString(),
+        escalated_by: data.escalated_by ?? data.alert?.escalated_by ?? null,
+        escalated_to: Array.isArray(data.escalated_to) ? data.escalated_to : [],
+        isOptimistic: false,
+      })
+    } catch (err) {
+      handleAlertUpdate(alertId, {
+        status: previousStatus,
+        alert_tier: previousTier,
+        isOptimistic: false,
+      })
+      setDismissErrors((prev) => ({
+        ...prev,
+        [alertId]: `Unable to escalate alert: ${err.message}`,
+      }))
+    } finally {
+      setEscalatingIds((prev) => {
+        const next = new Set(prev)
+        next.delete(alertId)
+        return next
+      })
+    }
+  }
+
+  const handleTriggerSos = async () => {
+    const trimmed = (userId || '').trim()
+    if (!trimmed || sosSubmitting) return
+    setSosSubmitting(true)
+    setSosFeedback(null)
+    try {
+      const body = { user_id: trimmed }
+      if (currentLocation?.lat != null && currentLocation?.lng != null) {
+        body.lat = currentLocation.lat
+        body.lng = currentLocation.lng
+      }
+      const res = await fetch('/api/alerts/sos', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      })
+      const data = await res.json().catch(() => ({}))
+      if (!res.ok) {
+        throw new Error(data.detail || `HTTP ${res.status}`)
+      }
+      setSosFeedback({
+        type: 'success',
+        message: data.created ? 'Tier-3 SOS alert triggered.' : 'Active SOS alert updated.',
+      })
+      if (fetchAlerts) {
+        fetchAlerts(trimmed)
+      }
+    } catch (err) {
+      setSosFeedback({
+        type: 'error',
+        message: `SOS request failed: ${err.message}`,
+      })
+    } finally {
+      setSosSubmitting(false)
+    }
+  }
 
   // Dismissal flow (uses exact same backend API & optimistic update)
   const handleDismiss = async (alert) => {
     const alertId = alert.alert_id
-    if (!alertId || dismissingIds.has(alertId)) return
+    if (!alertId || isActionBusy(alertId)) return
 
     setDismissErrors((prev) => {
       const next = { ...prev }
@@ -532,11 +1028,13 @@ export default function CaregiverDashboard({
         headers: { 'Content-Type': 'application/json' },
       })
 
+      const data = await res.json().catch(() => ({}))
       if (!res.ok) {
-        throw new Error(`HTTP ${res.status}: ${res.statusText}`)
+        if (res.status === 409 && fetchAlerts) {
+          fetchAlerts(userId)
+        }
+        throw new Error(data.detail || `HTTP ${res.status}: ${res.statusText}`)
       }
-
-      const data = await res.json()
 
       // Case A: 4th dismissal requiring formal recalibration
       if (data.status === 'recalibration_required') {
@@ -604,7 +1102,18 @@ export default function CaregiverDashboard({
               <span className="avatar-icon">🛡️</span>
             </div>
             <div className="caregiver-identity-info">
-              <div className="caregiver-eyebrow">CAREGIVER SAFETY INTEL</div>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
+                <div className="caregiver-eyebrow">CAREGIVER SAFETY INTEL</div>
+                {onBackToFamily && userRole !== 'patient' && (
+                  <button
+                    type="button"
+                    className="family-back-btn"
+                    onClick={onBackToFamily}
+                  >
+                    ← Family Hub
+                  </button>
+                )}
+              </div>
               <div className="caregiver-title-row">
                 <h1 className="caregiver-title">Mobility Guardian</h1>
                 <div className="caregiver-person-badge">
@@ -644,10 +1153,22 @@ export default function CaregiverDashboard({
                 type="text"
                 className="control-input-compact"
                 value={inputUserId}
-                onChange={(e) => setInputUserId(e.target.value)}
+                disabled={userRole === 'patient'}
+                title={
+                  userRole === 'patient'
+                    ? 'Patients can only monitor their own profile'
+                    : assignedPatients.length > 0
+                    ? `Assigned patients: ${assignedPatients.map((p) => p.patient_id).join(', ')}`
+                    : undefined
+                }
+                onChange={(e) => {
+                  if (userRole === 'patient') return
+                  setInputUserId(e.target.value)
+                }}
                 onKeyDown={(e) => {
                   if (e.key === 'Enter') {
                     e.preventDefault()
+                    if (userRole === 'patient') return
                     const trimmed = (inputUserId || '').trim()
                     if (!trimmed) return
                     if (isConnected) handleDisconnectClick()
@@ -686,18 +1207,70 @@ export default function CaregiverDashboard({
           </form>
         </div>
 
+        {/* Linked Family Quick-Switcher (when multiple or assigned members exist) */}
+        {userRole !== 'patient' &&
+          (() => {
+            const switcherList =
+              familySwitcherMembers.length > 0
+                ? familySwitcherMembers
+                : assignedPatients.map((p) => ({
+                    patient_id: p.patient_id,
+                    display_name: p.display_name || p.patient_id,
+                    relationship: p.relationship || 'Family Member',
+                  }))
+            if (switcherList.length === 0) return null
+            return (
+              <div className="family-quick-switcher" data-testid="caregiver-member-switcher">
+                <span className="family-switcher-label">Switch Loved One:</span>
+                <div className="family-switcher-pills">
+                  {switcherList.map((m) => {
+                    const isCurrent = m.patient_id === (userId || '').trim()
+                    return (
+                      <button
+                        key={m.patient_id}
+                        type="button"
+                        className={`family-switcher-pill ${isCurrent ? 'active' : ''}`}
+                        onClick={() => {
+                          if (isCurrent) return
+                          if (isConnected) handleDisconnectClick()
+                          setUserId(m.patient_id)
+                        }}
+                      >
+                        <span aria-hidden="true">{getRelationshipIcon(m.relationship)}</span>
+                        <span>{m.display_name || m.patient_id}</span>
+                      </button>
+                    )
+                  })}
+                </div>
+              </div>
+            )
+          })()}
+
         {/* Live Status Indicators Bar */}
         <div className="caregiver-header-badges">
           {/* Patient Consent Status Pill */}
           {patientConsent?.isConsented ? (
-            <span
-              className="caregiver-status-pill pill-active"
-              title="Authorized patient & guardian consent on file (§2.7)"
-            >
-              <span className="pill-dot"></span>
-              ✓ Patient Consent on File
-            </span>
-          ) : (
+            <>
+              <span
+                className="caregiver-status-pill pill-active"
+                title="Authorized patient & guardian consent on file (§2.7)"
+              >
+                <span className="pill-dot"></span>
+                ✓ Patient Consent on File
+              </span>
+              {canManageConsent && (
+                <button
+                  type="button"
+                  className="caregiver-status-pill pill-subtle clickable"
+                  disabled={revokingConsent}
+                  onClick={handleRevokeTelemetryConsent}
+                  title="Stop telemetry & location tracking while keeping care profile accessible"
+                >
+                  {revokingConsent ? 'Revoking...' : 'Revoke Telemetry Consent'}
+                </button>
+              )}
+            </>
+          ) : canManageConsent ? (
             <button
               type="button"
               className="caregiver-status-pill pill-consent-required clickable"
@@ -706,6 +1279,13 @@ export default function CaregiverDashboard({
             >
               ⚠️ Patient Consent Required
             </button>
+          ) : (
+            <span
+              className="caregiver-status-pill pill-consent-required"
+              title="Only the primary guardian can record patient consent"
+            >
+              ⚠️ Patient Consent Required (Primary Guardian Only)
+            </span>
           )}
           <span
             className={`caregiver-status-pill ${
@@ -740,13 +1320,27 @@ export default function CaregiverDashboard({
             {batteryStatusText}
           </span>
 
-          <span className="caregiver-status-pill pill-subtle">
+          <span className={`caregiver-status-pill ${isRiskOnline && hasValidLocation && isLocationUnreliable && !isTelemetryStale ? 'pill-warning' : 'pill-subtle'}`}>
             🛰️ {!isRiskOnline
               ? 'GPS: Stream Offline'
               : !hasValidLocation
               ? 'GPS: Fix Unavailable'
               : gpsAccuracy != null
-              ? `GPS ±${gpsAccuracy.toFixed(1)}m${isTelemetryStale ? ' (Stale)' : latestRisk == null && hasHistoricalOnly ? ' (Historical)' : ''}`
+              ? `GPS ±${gpsAccuracy.toFixed(1)}m${
+                  isTelemetryStale
+                    ? ' (Stale)'
+                    : latestRisk == null && hasHistoricalOnly
+                    ? ' (Historical)'
+                    : isSignalDegraded
+                    ? ' (Degraded · PDR)'
+                    : isAccuracyDegraded
+                    ? ' (>25m Unverified)'
+                    : isGeofenceBreachActive
+                    ? ' (Breach)'
+                    : ''
+                }`
+              : isSignalDegraded
+              ? 'GPS: Degraded (PDR)'
               : 'GPS: Unavailable'}
           </span>
 
@@ -780,7 +1374,17 @@ export default function CaregiverDashboard({
                 : !hasValidLocation
                 ? 'GPS: Fix Unavailable'
                 : gpsAccuracy != null
-                ? `GPS ±${gpsAccuracy.toFixed(1)}m HDOP${isTelemetryStale ? ' (Stale)' : latestRisk == null && hasHistoricalOnly ? ' (Historical)' : ''}`
+                ? `GPS ±${gpsAccuracy.toFixed(1)}m HDOP${
+                    isTelemetryStale
+                      ? ' (Stale)'
+                      : latestRisk == null && hasHistoricalOnly
+                      ? ' (Historical)'
+                      : isSignalDegraded
+                      ? ' (Degraded · PDR)'
+                      : isAccuracyDegraded
+                      ? ' (Unverified >25m)'
+                      : ''
+                  }`
                 : 'GPS: Awaiting Fix'}
             </span>
             <span className="freshness-chip tabular-nums">
@@ -793,6 +1397,8 @@ export default function CaregiverDashboard({
             </span>
           </div>
         </div>
+
+        <p className="hero-status-description">{statusDescription}</p>
 
         {/* Bottom Care Action Card & Quick Utility Actions */}
         <div className="caregiver-hero-action-card">
@@ -814,6 +1420,22 @@ export default function CaregiverDashboard({
 
           {/* Approved Genuine Application Utilities (Section 6) */}
           <div className="hero-action-buttons-group">
+            {pendingCount > 0 && (
+              <button
+                type="button"
+                className="hero-action-btn hero-btn-urgent-alerts"
+                onClick={() => {
+                  const el = typeof document !== 'undefined' ? document.getElementById('caregiver-alerts-section') : null
+                  if (el && typeof el.scrollIntoView === 'function') {
+                    el.scrollIntoView({ behavior: 'smooth', block: 'start' })
+                  }
+                }}
+                title="Jump to active safety alerts requiring review"
+              >
+                <span>⚠️</span>
+                <span>{pendingCount} Active Alert{pendingCount === 1 ? '' : 's'} · Review</span>
+              </button>
+            )}
             <button
               type="button"
               className="hero-action-btn hero-btn-primary"
@@ -832,15 +1454,17 @@ export default function CaregiverDashboard({
               <span>🗺️</span>
               <span>Focus Trail</span>
             </button>
-            <button
-              type="button"
-              className="hero-action-btn hero-btn-outline"
-              onClick={onSwitchToTechnical}
-              title="Switch to Operator Technical Inspector"
-            >
-              <span>🛠️</span>
-              <span>Technical View</span>
-            </button>
+            {typeof onSwitchToTechnical === 'function' && (
+              <button
+                type="button"
+                className="hero-action-btn hero-btn-outline"
+                onClick={onSwitchToTechnical}
+                title="Switch to Operator Technical Inspector"
+              >
+                <span>🛠️</span>
+                <span>Technical View</span>
+              </button>
+            )}
           </div>
         </div>
       </section>
@@ -848,17 +1472,23 @@ export default function CaregiverDashboard({
       {/* 3. Compact 4-Metric Summary Strip */}
       <div className="caregiver-metrics-strip">
         <div className="caregiver-metric-card">
-          <div className="metric-icon-disc metric-disc-shield">🛡️</div>
+          <div className="metric-icon-disc metric-disc-shield">{statusIcon}</div>
           <div className="metric-content">
             <span className="metric-eyebrow">Safety Status</span>
             <span className="metric-value">{statusTitle}</span>
             <span className="metric-hint">
-              {!isRiskOnline
+              {patientConsent && patientConsent.isConsented === false
+                ? 'Consent required'
+                : !isRiskOnline
                 ? 'Stream disconnected'
                 : isRiskConnecting
                 ? 'Connecting stream...'
                 : isAwaitingTelemetry
                 ? 'Awaiting initial fix'
+                : isGeofenceBreachActive
+                ? 'Outside safe zone'
+                : isLocationUnreliable
+                ? 'GPS unverified'
                 : isTelemetryStale
                 ? `Risk Tier: ${riskTier} (Stale fix)`
                 : latestRisk == null && hasHistoricalOnly
@@ -901,35 +1531,63 @@ export default function CaregiverDashboard({
           </div>
         </div>
 
-        <div className="caregiver-metric-card">
+        <div className="caregiver-metric-card" data-testid="caregiver-metric-device-health">
           <div className="metric-icon-disc metric-disc-battery">
             {isLowBattery ? '⚠️' : '🔋'}
           </div>
           <div className="metric-content">
-            <span className="metric-eyebrow">Device Power</span>
+            <span className="metric-eyebrow">Device Power &amp; Health</span>
             <span className="metric-value">
               {!isRiskOnline
-                ? 'Stream Offline'
+                ? primaryDevice
+                  ? `${activeDevices.length} Active`
+                  : revokedDevices.length > 0
+                  ? 'No Active Devices'
+                  : 'Stream Offline'
                 : isRiskConnecting
                 ? 'Connecting...'
                 : isBatteryAvailable
-                ? `${batteryPct}% Charged`
+                ? `${batteryPct}% Charged${isTelemetryStale ? ' (Stale)' : ''}`
+                : primaryDevice
+                ? `${activeDevices.length} Active Device${activeDevices.length === 1 ? '' : 's'}`
+                : revokedDevices.length > 0
+                ? 'No Active Devices'
+                : devicesFetchError
+                ? 'Status Unknown'
                 : 'Not Reported'}
             </span>
             <span className="metric-hint">
-              {!isRiskOnline
-                ? 'Stream disconnected'
-                : isRiskConnecting
-                ? 'Connecting to stream...'
-                : isLowBattery
-                ? 'Pulse power-saving mode'
-                : isTelemetryStale
-                ? `Cached from last fix (${telemetryAge || 'stale'})`
-                : latestRisk == null && hasHistoricalOnly
-                ? 'Cached from historical fix'
-                : isLiveTelemetryFresh
-                ? 'Live battery telemetry'
-                : 'Awaiting telemetry'}
+              {(() => {
+                const powerHint = !isRiskOnline
+                  ? 'Stream disconnected'
+                  : isRiskConnecting
+                  ? 'Connecting to stream...'
+                  : isLowBattery
+                  ? 'Pulse power-saving mode'
+                  : isTelemetryStale
+                  ? `Cached (${telemetryAge || 'stale'})`
+                  : latestRisk == null && hasHistoricalOnly
+                  ? 'Cached from historical fix'
+                  : isLiveTelemetryFresh
+                  ? 'Live battery telemetry'
+                  : devicesLoading
+                  ? 'Checking device registry...'
+                  : 'Awaiting telemetry'
+                const deviceHint = primaryDevice
+                  ? `${primaryDevice.device_name} · ${
+                      primaryDevice.last_seen_at
+                        ? isPrimaryDeviceSeenFresh
+                          ? `Seen ${getRelativeTime(primaryDevice.last_seen_at, now)}`
+                          : `Stale (${getRelativeTime(primaryDevice.last_seen_at, now)})`
+                        : 'Never seen'
+                    }`
+                  : revokedDevices.length > 0
+                  ? 'Registered device revoked'
+                  : devicesFetchError
+                  ? 'Device registry unavailable'
+                  : null
+                return deviceHint ? `${deviceHint} · ${powerHint}` : powerHint
+              })()}
             </span>
           </div>
         </div>
@@ -966,27 +1624,58 @@ export default function CaregiverDashboard({
         </div>
 
         <div className="caregiver-metric-card" data-testid="caregiver-metric-heartbeat">
-          <div className={`metric-icon-disc metric-disc-heart ${heartRateBpm != null && wearState === 'ON_WRIST' ? 'heartbeat-pulsing' : ''}`}>
+          <div className={`metric-icon-disc metric-disc-heart ${hbDisplay.pulseActive ? 'heartbeat-pulsing' : ''}`}>
             💓
           </div>
           <div className="metric-content">
-            <div className="metric-header-row" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '6px' }}>
+            <div className="metric-header-row" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '6px' }}>
               <span className="metric-eyebrow">Patient Heartbeat</span>
-              {heartRateBpm != null && (
+              {hbDisplay.showProvenanceBadge && heartRateBpm != null && (
                 <span
                   className="provenance-badge"
                   style={{
                     fontSize: '10px',
                     fontWeight: 700,
                     textTransform: 'uppercase',
+                    whiteSpace: 'nowrap',
                     padding: '2px 6px',
                     borderRadius: '4px',
-                    background: isSimulated ? '#fef3c7' : isHardware ? '#dcfce7' : '#f1f5f9',
-                    color: isSimulated ? '#b45309' : isHardware ? '#15803d' : '#64748b',
-                    border: `1px solid ${isSimulated ? '#fde68a' : isHardware ? '#bbf7d0' : '#cbd5e1'}`,
+                    background:
+                      hbDisplay.mode === 'historical' || hbDisplay.mode === 'stale'
+                        ? '#f1f5f9'
+                        : isSimulated
+                        ? '#fef3c7'
+                        : isHardware
+                        ? '#dcfce7'
+                        : '#f1f5f9',
+                    color:
+                      hbDisplay.mode === 'historical' || hbDisplay.mode === 'stale'
+                        ? '#475569'
+                        : isSimulated
+                        ? '#b45309'
+                        : isHardware
+                        ? '#15803d'
+                        : '#64748b',
+                    border: `1px solid ${
+                      hbDisplay.mode === 'historical' || hbDisplay.mode === 'stale'
+                        ? '#cbd5e1'
+                        : isSimulated
+                        ? '#fde68a'
+                        : isHardware
+                        ? '#bbf7d0'
+                        : '#cbd5e1'
+                    }`,
                   }}
                 >
-                  {isSimulated ? 'Simulated' : isHardware ? 'Hardware' : 'Unverified'}
+                  {hbDisplay.mode === 'historical'
+                    ? `Last Recorded · ${isSimulated ? 'Simulated' : isHardware ? 'Hardware' : 'Unverified'}`
+                    : hbDisplay.mode === 'stale'
+                    ? `Stale · ${isSimulated ? 'Simulated' : isHardware ? 'Hardware' : 'Unverified'}`
+                    : isSimulated
+                    ? 'Simulated'
+                    : isHardware
+                    ? 'Hardware'
+                    : 'Unverified'}
                 </span>
               )}
             </div>
@@ -1019,6 +1708,18 @@ export default function CaregiverDashboard({
             configuredSafeZone={activeCompanion?.safe_zone}
             patientSafeZones={safeZones}
             patientStatus={patientStatus}
+            gpsAccuracy={gpsAccuracy}
+            isSignalDegraded={isSignalDegraded}
+            geofenceStatus={geofenceStatus}
+            zonePickerMode={zonePickerMode}
+            zoneDraft={zoneDraft}
+            isEditingZone={isEditingSafeZone}
+            onMapPickLocation={(coords) => setPickedLocation({ coords, key: Date.now() })}
+            liveGroupSnapshot={liveGroupSnapshot}
+            onExitLiveGroup={() => {
+              setActiveLiveGroup(null)
+              setLiveGroupSnapshot(null)
+            }}
           />
         </div>
 
@@ -1029,8 +1730,109 @@ export default function CaregiverDashboard({
             currentLocation={currentLocation}
             onCompanionStateChange={setActiveCompanion}
             patientConsent={patientConsent}
-            onOpenConsentModal={() => setShowConsentModal(true)}
+            onOpenConsentModal={canManageConsent ? () => setShowConsentModal(true) : null}
+            devSimulationEnabled={devSimulationEnabled}
+            canManageCompanion={caregiverAccessLevel !== 'secondary_caregiver'}
           />
+
+          {/* Saved Places & Safe Zones Management (Batch A1) */}
+          <SavedPlacesPanel
+            userId={userId}
+            safeZones={safeZones}
+            refreshSafeZones={refreshSafeZones}
+            currentLocation={currentLocation}
+            patientConsent={patientConsent}
+            onOpenConsentModal={canManageConsent ? () => setShowConsentModal(true) : null}
+            canManageSafety={canManageSafety}
+            hasMountedMap={Boolean(canManageSafety || currentLocation?.lat != null || locationHistory.length > 0 || safeZones.some((z) => z.is_enabled !== false))}
+            zonePickerMode={zonePickerMode}
+            setZonePickerMode={setZonePickerMode}
+            onDraftChange={setZoneDraft}
+            onFormOpenChange={setIsEditingSafeZone}
+            pickedLocation={pickedLocation}
+            onClearPickedLocation={() => setPickedLocation(null)}
+            onFocusZone={(coords) => setMapActionTrigger({ type: 'focusZone', coords, key: Date.now() })}
+          />
+
+          {/* Daily Care Observations (Phase 3) */}
+          <DailyCareLogPanel
+            userId={userId}
+            userRole={userRole}
+          />
+
+          {/* Daily Movement Summary (Batch A2) */}
+          <DailySummaryPanel
+            userId={userId}
+            patientConsent={patientConsent}
+          />
+
+          {/* Patient-Side Foreground Browser GPS Sender (when signed in as patient) */}
+          {userRole === 'patient' && (
+            <PatientLocationSenderPanel
+              userId={userId}
+              patientConsent={patientConsent}
+            />
+          )}
+
+          {/* Patient Tracking Devices (Phase 1) */}
+          <DeviceManagementPanel
+            userId={userId}
+            devices={patientDevices}
+            loading={devicesLoading}
+            canManageSafety={canManageSafety}
+            onRefreshDevices={fetchPatientDevices}
+          />
+
+          {/* Patient Info & Care Plan (Phase 1) */}
+          <PatientCareProfilePanel
+            userId={userId}
+            userRole={userRole}
+            canManageSafety={canManageSafety}
+            onProfileLoaded={setCareProfile}
+          />
+
+          {/* Medication Management (Phase 2) */}
+          <MedicationCarePanel
+            userId={userId}
+            userRole={userRole}
+            canManageSafety={canManageSafety}
+          />
+
+          {/* Discharge Readiness & Care Tasks (Phase 2) */}
+          <DischargeTasksPanel
+            userId={userId}
+            userRole={userRole}
+            canManageSafety={canManageSafety}
+          />
+
+          {/* Care Team Roles & Persistent Multi-Member Groups (Batch A3) */}
+          <CaregiverTeamGroupsPanel
+            userId={userId}
+            userRole={userRole}
+            caregiverAccessLevel={caregiverAccessLevel}
+            canManageSafety={canManageSafety}
+            patientConsent={patientConsent}
+            activeCompanion={activeCompanion}
+            activeLiveGroupId={activeLiveGroup?.group_id || null}
+            liveGroupSnapshot={liveGroupSnapshot}
+            onSelectLiveGroup={(grp) => {
+              if (!grp) {
+                setActiveLiveGroup(null)
+                setLiveGroupSnapshot(null)
+              } else {
+                setActiveLiveGroup(grp)
+              }
+            }}
+          />
+
+          {/* Patient-Side Family Invitations & Acceptance */}
+          {userRole === 'patient' && (
+            <PatientFamilyInvitesPanel
+              patientConsent={patientConsent}
+              pendingInviteToken={pendingFamilyInviteToken}
+              onClearPendingInviteToken={onClearPendingFamilyInviteToken}
+            />
+          )}
 
           {/* Card 1: Plain-Language Movement Observations (Requirement 1) */}
           <div className="panel caregiver-insights-card">
@@ -1183,25 +1985,114 @@ export default function CaregiverDashboard({
           </div>
 
           {/* Card 2: Alerts & Safe Route Recalibration (Requirement 2) */}
-          <div className="panel caregiver-alerts-card">
+          <div id="caregiver-alerts-section" className="panel caregiver-alerts-card">
             <div className="panel-header">
-              <h2 className="panel-title">Active Safety Alerts</h2>
-              <span className="badge-count">
-                {isAlertOffline
-                  ? alertMessages.length === 0
-                    ? 'Monitoring Inactive · Connect to Sync Alerts'
-                    : `${pendingCount} active · ${dismissedCount} dismissed (Stream Offline)`
-                  : isAlertConnecting || alertsLoading
-                  ? 'Syncing alerts...'
-                  : alertsError && alertMessages.length === 0
-                  ? 'Alerts unavailable'
-                  : pendingCount === 0
-                  ? dismissedCount > 0
-                    ? `0 active (${dismissedCount} dismissed)`
-                    : '0 active alerts'
-                  : `${pendingCount} active alert${pendingCount === 1 ? '' : 's'}${dismissedCount > 0 ? ` (${dismissedCount} dismissed)` : ''}`}
-              </span>
+              <div className="alert-header-title-row">
+                <h2 className="panel-title">Active Safety Alerts</h2>
+                <span className="badge-count">
+                  {isAlertOffline
+                    ? alertMessages.length === 0
+                      ? 'Monitoring Inactive · Connect to Sync Alerts'
+                      : `${activeAlertCount} active · ${dismissedCount} dismissed (Stream Offline)`
+                    : isAlertConnecting || alertsLoading
+                    ? 'Syncing alerts...'
+                    : alertsError && alertMessages.length === 0
+                    ? 'Alerts unavailable'
+                    : activeAlertCount === 0
+                    ? dismissedCount > 0
+                      ? `0 active (${dismissedCount} dismissed)`
+                      : '0 active alerts'
+                    : `${activeAlertCount} active alert${activeAlertCount === 1 ? '' : 's'}${dismissedCount > 0 ? ` (${dismissedCount} dismissed)` : ''}`}
+                </span>
+              </div>
+              <div className="alert-header-actions-row">
+                <div className="alert-filter-tabs" role="tablist" aria-label="Filter alerts by status">
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={alertFilter === 'all'}
+                    className={`alert-filter-tab ${alertFilter === 'all' ? 'active' : ''}`}
+                    onClick={() => setAlertFilter('all')}
+                  >
+                    All ({alertMessages.length})
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={alertFilter === 'active'}
+                    className={`alert-filter-tab ${alertFilter === 'active' ? 'active' : ''}`}
+                    onClick={() => setAlertFilter('active')}
+                  >
+                    Active ({activeAlertCount})
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={alertFilter === 'history'}
+                    className={`alert-filter-tab ${alertFilter === 'history' ? 'active' : ''}`}
+                    onClick={() => setAlertFilter('history')}
+                  >
+                    History ({historyAlertCount})
+                  </button>
+                </div>
+                {canTriggerSos && (userId || '').trim() && (
+                  <button
+                    type="button"
+                    className="btn-sos-trigger"
+                    disabled={sosSubmitting || patientConsent?.isConsented === false}
+                    onClick={handleTriggerSos}
+                    title={
+                      patientConsent?.isConsented === false
+                        ? 'Consent required before triggering SOS'
+                        : 'Trigger immediate Tier-3 SOS emergency alert'
+                    }
+                  >
+                    {sosSubmitting ? 'Sending SOS...' : '🆘 Trigger SOS'}
+                  </button>
+                )}
+              </div>
             </div>
+
+            {sosFeedback && (
+              <div
+                className={sosFeedback.type === 'error' ? 'alert-error-banner' : 'alert-confirmed-badge'}
+                role="status"
+                style={{ marginBottom: '12px' }}
+              >
+                {sosFeedback.message}
+              </div>
+            )}
+
+            {activeAlerts.length > 0 &&
+              careProfile &&
+              (careProfile.emergency_contacts?.length > 0 ||
+                careProfile.calming_strategies?.length > 0) && (
+                <div
+                  className="care-alert-responder-strip"
+                  style={{
+                    padding: '8px 12px',
+                    borderRadius: '8px',
+                    background: '#fff7ed',
+                    border: '1px solid #fed7aa',
+                    marginBottom: '12px',
+                    fontSize: '12px',
+                  }}
+                >
+                  {careProfile.emergency_contacts?.length > 0 && (
+                    <div>
+                      <strong>Emergency Contacts:</strong>{' '}
+                      {careProfile.emergency_contacts
+                        .map((c) => `${c.name} (${c.relationship}): ${c.phone}`)
+                        .join(' · ')}
+                    </div>
+                  )}
+                  {careProfile.calming_strategies?.length > 0 && (
+                    <div style={{ marginTop: '2px' }}>
+                      <strong>Calming Guidance:</strong> {careProfile.calming_strategies.join(', ')}
+                    </div>
+                  )}
+                </div>
+              )}
 
             {/* Safe Route Recalibration Banner */}
             {recalibrationPrompt && (
@@ -1251,13 +2142,45 @@ export default function CaregiverDashboard({
               </div>
             ) : (
               <div className="caregiver-alerts-list">
-                {alertMessages.map((alert) => {
+                {(() => {
+                  const orderedAlerts = [...pendingAlerts, ...alertMessages.filter((a) => a.status !== 'PENDING')]
+                  const priorityRank = {
+                    ESCALATED: 0,
+                    PENDING: 1,
+                    ACKNOWLEDGED: 2,
+                    DISMISSED_SAFE: 3,
+                    AUTO_RESOLVED: 4,
+                  }
+                  const prioritizedAlerts = [...orderedAlerts].sort(
+                    (a, b) => (priorityRank[a.status] ?? 5) - (priorityRank[b.status] ?? 5)
+                  )
+                  const displayedAlerts =
+                    alertFilter === 'active'
+                      ? prioritizedAlerts.filter((a) => a.status === 'PENDING' || a.status === 'ACKNOWLEDGED' || a.status === 'ESCALATED')
+                      : alertFilter === 'history'
+                      ? prioritizedAlerts.filter((a) => a.status === 'DISMISSED_SAFE' || a.status === 'AUTO_RESOLVED')
+                      : prioritizedAlerts
+                  if (displayedAlerts.length === 0) {
+                    return (
+                      <div className="empty-state">
+                        No {alertFilter === 'active' ? 'active' : 'historical'} alerts recorded for this filter.
+                      </div>
+                    )
+                  }
+                  return displayedAlerts.map((alert) => {
                   const alertId = alert.alert_id
                   const isDismissing = dismissingIds.has(alertId)
+                  const isAcknowledging = acknowledgingIds.has(alertId)
+                  const isEscalating = escalatingIds.has(alertId)
+                  const isBusy = isDismissing || isAcknowledging || isEscalating
                   const isRecalibrating = recalibrationPrompt?.alertId === alertId
                   const errorMsg = dismissErrors[alertId]
                   const isPending = alert.status === 'PENDING'
+                  const isAcknowledged = alert.status === 'ACKNOWLEDGED'
+                  const isEscalated = alert.status === 'ESCALATED'
+                  const isActionable = isPending || isAcknowledged || isEscalated
                   const isDismissed = alert.status === 'DISMISSED_SAFE'
+                  const isAutoResolved = alert.status === 'AUTO_RESOLVED'
                   const isExpanded = expandedAlertIds.has(alertId)
                   const dismissalCount =
                     alert.dismissal_count_in_window ??
@@ -1267,13 +2190,37 @@ export default function CaregiverDashboard({
                     (dismissalCount != null
                       ? 1.0 - Math.min(0.30, 0.10 * dismissalCount)
                       : null)
+                  const matchedZone =
+                    alert.zone_id && alert.zone_id.startsWith('zone_')
+                      ? safeZones.find((z) => z.zone_id === alert.zone_id)
+                      : null
+                  const alertTitle =
+                    alert.title
+                      ? alert.title
+                      : alert.zone_id === 'sos_emergency'
+                      ? '🆘 Emergency SOS Triggered'
+                      : alert.zone_id && alert.zone_id.startsWith('zone_')
+                      ? `${matchedZone ? getSafeZoneCategoryMeta(matchedZone.category).icon : '🛡️'} Safe Zone Departure (${matchedZone?.name || 'Safe Zone'})`
+                      : alert.zone_id === 'telemetry_silence'
+                      ? '📡 Telemetry Signal Lost (Monitoring Interrupted)'
+                      : alert.zone_id === 'gps_degradation'
+                      ? '🛰️ Prolonged GPS Signal Loss / Blind Spot'
+                      : alert.zone_id === 'group_separation'
+                      ? '👥 Group Separation Alert'
+                      : alert.zone_id === 'loop_detection'
+                      ? '🔄 Repetitive Looping Outlier'
+                      : alert.zone_id === 'behavioral_escalation'
+                      ? '⚠️ Behavioral Trajectory Escalation'
+                      : alert.alert_tier === 3
+                      ? '🚨 High-Risk Movement Alert'
+                      : '⚠️ Unusual Movement Alert'
 
                   return (
                     <div
                       key={alertId}
                       className={`caregiver-alert-card ${
                         alert.alert_tier === 3 ? 'alert-tier-3' : 'alert-tier-2'
-                      } ${isExpanded ? 'alert-card-expanded' : ''}`}
+                      } ${!isActionable ? 'alert-card-resolved' : ''} ${isExpanded ? 'alert-card-expanded' : ''}`}
                     >
                       {/* Top Bar: Severity Badge, Status Pill, Relative Time */}
                       <div className="alert-card-header">
@@ -1291,6 +2238,10 @@ export default function CaregiverDashboard({
                             className={`alert-status-pill ${
                               isDismissed
                                 ? 'pill-dismissed'
+                                : isEscalated
+                                ? 'pill-escalated'
+                                : isAcknowledged
+                                ? 'pill-acknowledged'
                                 : isPending
                                 ? 'pill-pending'
                                 : 'pill-other'
@@ -1298,6 +2249,12 @@ export default function CaregiverDashboard({
                           >
                             {isDismissed
                               ? '✓ Dismissed Safe'
+                              : isAutoResolved
+                              ? '✓ Auto-Resolved'
+                              : isEscalated
+                              ? '🚨 Escalated to Secondary'
+                              : isAcknowledged
+                              ? '👁️ Acknowledged'
                               : isPending
                               ? '● Action Recommended'
                               : alert.status}
@@ -1311,12 +2268,26 @@ export default function CaregiverDashboard({
                         </span>
                       </div>
 
+                      <h4 className="caregiver-alert-title">{alertTitle}</h4>
+
                       {/* Primary Description */}
                       <p className="alert-message-text">
                         {(() => {
+                          if (alert.zone_id === 'sos_emergency') {
+                            return 'Manual or device SOS emergency alert activated. Immediate direct contact with the monitored person is recommended.'
+                          }
                           if (alert.zone_id && alert.zone_id.startsWith('zone_')) {
-                            const matchedZone = safeZones.find((z) => z.zone_id === alert.zone_id)
-                            return `Home geofence exit confirmed. Monitored person departed ${matchedZone?.name || 'safe zone'}. Prompt check recommended.`
+                            const zoneLabel = matchedZone?.name || 'designated safe zone'
+                            return `${matchedZone?.name ? `${matchedZone.name} geofence exit confirmed.` : 'Safe-zone exit confirmed.'} Monitored person departed ${zoneLabel}. Prompt check recommended.`
+                          }
+                          if (alert.zone_id === 'gps_degradation') {
+                            return 'Prolonged GPS signal degradation or untracked PDR displacement detected. Location and safe-zone status cannot be verified reliably.'
+                          }
+                          if (alert.zone_id === 'telemetry_silence') {
+                            return 'No live telemetry packets have been received within the freshness window. Monitoring continuity is interrupted and patient safety cannot be verified.'
+                          }
+                          if (alert.zone_id === 'group_separation') {
+                            return 'Companion / group separation detected outside the 50m proximity threshold while monitoring.'
                           }
                           if (alert.zone_id === 'behavioral_escalation') {
                             return 'Sustained anomalous pacing pattern detected outside safe area. Caregiver verification recommended.'
@@ -1330,13 +2301,29 @@ export default function CaregiverDashboard({
                         })()}
                       </p>
 
+                      {isEscalated && Array.isArray(alert.escalated_to) && alert.escalated_to.length > 0 && (
+                        <div className="alert-action-prompt">
+                          <span className="prompt-icon">📣</span>
+                          <span>
+                            Escalated to secondary caregivers:{' '}
+                            <strong>
+                              {alert.escalated_to
+                                .map((t) => t.display_name || t.caregiver_id)
+                                .join(', ')}
+                            </strong>
+                          </span>
+                        </div>
+                      )}
+
                       {/* Recommended Action Prompt */}
-                      <div className="alert-action-prompt">
-                        <span className="prompt-icon">💡</span>
-                        <span>
-                          Recommended Action: Check on <strong>{personLabel}</strong> directly to confirm their safety.
-                        </span>
-                      </div>
+                      {isPending && (
+                        <div className="alert-action-prompt">
+                          <span className="prompt-icon">💡</span>
+                          <span>
+                            Recommended Action: Check on <strong>{personLabel}</strong> directly to confirm their safety.
+                          </span>
+                        </div>
+                      )}
 
                       {/* Expand/Collapse Context Toggle */}
                       <div className="alert-expand-bar">
@@ -1380,6 +2367,24 @@ export default function CaregiverDashboard({
                                 <span className="field-value mono">{alert.grid_cell_id}</span>
                               </div>
                             )}
+                            {alert.acknowledged_at && (
+                              <div className="detail-field">
+                                <span className="field-label">Acknowledged:</span>
+                                <span className="field-value">
+                                  {getRelativeTime(alert.acknowledged_at, now)}
+                                  {alert.acknowledged_by ? ` (${alert.acknowledged_by})` : ''}
+                                </span>
+                              </div>
+                            )}
+                            {alert.escalated_at && (
+                              <div className="detail-field">
+                                <span className="field-label">Escalated:</span>
+                                <span className="field-value">
+                                  {getRelativeTime(alert.escalated_at, now)}
+                                  {alert.escalated_by ? ` (${alert.escalated_by})` : ''}
+                                </span>
+                              </div>
+                            )}
                             {sensitivityMultiplier != null && (
                               <div className="detail-field">
                                 <span className="field-label">Zone Sensitivity:</span>
@@ -1413,36 +2418,106 @@ export default function CaregiverDashboard({
 
                       {/* Action Footer */}
                       <div className="alert-footer-actions">
-                        {isPending ? (
-                          <button
-                            type="button"
-                            className="btn btn-primary alert-confirm-btn"
-                            disabled={isDismissing || isRecalibrating}
-                            onClick={() => handleDismiss(alert)}
-                            aria-busy={isDismissing}
-                            aria-label="Confirm status and dismiss alert"
-                          >
-                            {isDismissing ? (
-                              <>
-                                <span className="spinner-inline" aria-hidden="true">⏳</span>
-                                <span>Confirming & Dismissing...</span>
-                              </>
-                            ) : isRecalibrating ? (
-                              <>
-                                <span aria-hidden="true">🔒</span>
-                                <span>Baseline Update Required</span>
-                              </>
-                            ) : (
-                              <>
-                                <span aria-hidden="true">✓</span>
-                                <span>Confirm Status & Dismiss</span>
-                              </>
+                        {isActionable && canDismissAlerts ? (
+                          <div className="alert-action-buttons-group">
+                            {isPending && (
+                              <button
+                                type="button"
+                                className="btn btn-secondary alert-secondary-btn"
+                                disabled={isBusy}
+                                onClick={() => handleAcknowledge(alert)}
+                                aria-busy={isAcknowledging}
+                              >
+                                {isAcknowledging ? 'Acknowledging...' : '👁️ Acknowledge'}
+                              </button>
                             )}
-                          </button>
+                            {(isPending || isAcknowledged) && canEscalateAlerts && (
+                              <button
+                                type="button"
+                                className="btn alert-escalate-btn"
+                                disabled={isBusy}
+                                onClick={() => handleEscalate(alert)}
+                                aria-busy={isEscalating}
+                              >
+                                {isEscalating ? 'Escalating...' : '🚨 Escalate to Secondary'}
+                              </button>
+                            )}
+                            {(isPending || isAcknowledged || isEscalated) && (
+                              <button
+                                type="button"
+                                className="btn btn-secondary alert-secondary-btn"
+                                disabled={isBusy}
+                                onClick={() => handleResolve(alert)}
+                              >
+                                {resolvingIds.has(alertId) ? 'Resolving...' : '✓ Resolve'}
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              className="btn btn-primary alert-confirm-btn"
+                              disabled={isBusy || isRecalibrating}
+                              onClick={() => handleDismiss(alert)}
+                              aria-busy={isDismissing}
+                              aria-label="Confirm status and dismiss alert"
+                            >
+                              {isDismissing ? (
+                                <>
+                                  <span className="spinner-inline" aria-hidden="true">⏳</span>
+                                  <span>Confirming & Dismissing...</span>
+                                </>
+                              ) : isRecalibrating ? (
+                                <>
+                                  <span aria-hidden="true">🔒</span>
+                                  <span>Baseline Update Required</span>
+                                </>
+                              ) : (
+                                <>
+                                  <span aria-hidden="true">✓</span>
+                                  <span>Confirm Status & Dismiss</span>
+                                </>
+                              )}
+                            </button>
+                          </div>
+                        ) : isActionable ? (
+                          <div className="alert-confirmed-badge">
+                            <span>
+                              {isEscalated
+                                ? 'Escalated — Caregiver Response Pending'
+                                : isAcknowledged
+                                ? 'Acknowledged by Caregiver'
+                                : 'Pending Caregiver Review'}
+                            </span>
+                          </div>
                         ) : isDismissed ? (
                           <div className="alert-confirmed-badge">
                             <span aria-hidden="true">✓</span>
                             <span>Dismissed Safe by Caregiver</span>
+                          </div>
+                        ) : isAutoResolved ? (
+                          <div className="alert-confirmed-badge" style={{ color: '#059669' }}>
+                            <span aria-hidden="true">✓</span>
+                            <span>
+                              {alert.zone_id === 'group_separation'
+                                ? 'Auto-Resolved (Group Reunited)'
+                                : alert.zone_id === 'loop_detection'
+                                ? 'Auto-Resolved (Looping Resolved)'
+                                : alert.zone_id === 'behavioral_escalation'
+                                ? 'Auto-Resolved (Movement Normalized)'
+                                : alert.zone_id === 'gps_degradation'
+                                ? 'Auto-Resolved (Clear GPS Restored)'
+                                : alert.zone_id === 'telemetry_silence'
+                                ? 'Auto-Resolved (Live Telemetry Resumed)'
+                                : alert.zone_id && alert.zone_id.startsWith('zone_')
+                                ? 'Auto-Resolved (Safe Zone Re-entered)'
+                                : 'Auto-Resolved'}
+                            </span>
+                          </div>
+                        ) : alert.status === 'RESOLVED' ? (
+                          <div className="alert-confirmed-badge" style={{ color: '#059669' }}>
+                            <span aria-hidden="true">✓</span>
+                            <span>
+                              Resolved{alert.resolved_by ? ` by ${alert.resolved_by}` : ''}
+                            </span>
                           </div>
                         ) : (
                           <span className="status-label">{alert.status}</span>
@@ -1450,7 +2525,8 @@ export default function CaregiverDashboard({
                       </div>
                     </div>
                   )
-                })}
+                  })
+                })()}
               </div>
             )}
           </div>
@@ -1458,7 +2534,7 @@ export default function CaregiverDashboard({
       </div>
 
       {/* Patient Consent Setup Modal */}
-      {showConsentModal && (
+      {showConsentModal && canManageConsent && (
         <PatientConsentModal
           userId={userId}
           onClose={() => setShowConsentModal(false)}

@@ -42,6 +42,17 @@ class DecisionState(str, Enum):
     CRITICAL = "CRITICAL"
 
 
+class EvaluationStatus(str, Enum):
+    """Canonical lifecycle status for live and batch ML window evaluations."""
+
+    WINDOW_EVALUATED = "WINDOW_EVALUATED"
+    ACCUMULATING_WINDOW = "ACCUMULATING_WINDOW"
+    CARRIED_FORWARD = "CARRIED_FORWARD"
+    INSUFFICIENT_EVIDENCE = "INSUFFICIENT_EVIDENCE"
+    DEGRADED_SIGNAL_FALLBACK = "DEGRADED_SIGNAL_FALLBACK"
+    ERROR = "ERROR"
+
+
 # ==============================================================================
 # CENTRALIZED CONFIGURATION
 # ==============================================================================

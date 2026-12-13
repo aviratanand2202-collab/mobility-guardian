@@ -551,3 +551,30 @@ def test_comprehensive_pre_submission_safeguards():
     np.random.seed(cfg.random_seed)
     r2 = np.random.rand(10)
     np.testing.assert_array_equal(r1, r2)
+
+
+def test_explain_with_shap_returns_attributions():
+    """Verify XGBoostRiskModel.explain_with_shap runs end-to-end with installed NumPy/SHAP versions."""
+    rng = np.random.RandomState(42)
+    n_train, n_val = 40, 16
+    X_tr = pd.DataFrame({
+        "mean_speed_mps": rng.normal(1.2, 0.3, n_train),
+        "tortuosity_index": rng.normal(1.5, 0.4, n_train),
+        "entropy_directional": rng.normal(1.8, 0.5, n_train),
+    })
+    y_tr = pd.Series((X_tr["tortuosity_index"] > 1.5).astype(int))
+    X_va = pd.DataFrame({
+        "mean_speed_mps": rng.normal(1.2, 0.3, n_val),
+        "tortuosity_index": rng.normal(1.5, 0.4, n_val),
+        "entropy_directional": rng.normal(1.8, 0.5, n_val),
+    })
+    y_va = pd.Series((X_va["tortuosity_index"] > 1.5).astype(int))
+
+    cfg = RiskConfig(xgb_n_estimators=10, xgb_early_stopping_rounds=5)
+    model = XGBoostRiskModel(config=cfg).fit(X_tr, y_tr, X_va, y_va)
+    explanation = model.explain_with_shap(X_va, max_samples=16)
+
+    assert "TreeSHAP" in explanation["disclaimer"]
+    assert set(explanation["top_features"]) == set(X_tr.columns)
+    assert len(explanation["feature_importance"]) == 3
+    assert all(val >= 0.0 for val in explanation["feature_importance"].values())

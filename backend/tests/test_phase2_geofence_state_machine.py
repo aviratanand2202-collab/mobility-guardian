@@ -16,7 +16,7 @@ Verifies:
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import sys
 from unittest.mock import AsyncMock, patch
@@ -451,17 +451,19 @@ def test_custom_configurable_debouncing_thresholds():
         hysteresis_buffer_m=10.0,
     )
 
+    t_base = datetime.now(timezone.utc)
+
     # Reading 1: Inside
     res1 = asyncio.run(evaluate_patient_geofence_boundaries(
         user_id=user_id, lat=39.9000, lng=116.4000, accuracy_m=5.0,
-        timestamp=datetime.now(timezone.utc), config=custom_config
+        timestamp=t_base, config=custom_config
     ))
     assert res1.zone_states[0]["state"] == BoundaryState.INSIDE.value
 
     # Reading 2: Outside (1st) -> EXIT_PENDING
     res2 = asyncio.run(evaluate_patient_geofence_boundaries(
         user_id=user_id, lat=39.9050, lng=116.4000, accuracy_m=5.0,
-        timestamp=datetime.now(timezone.utc), config=custom_config
+        timestamp=t_base + timedelta(seconds=10), config=custom_config
     ))
     assert res2.zone_states[0]["state"] == BoundaryState.EXIT_PENDING.value
     assert len(res2.alerts_triggered) == 0
@@ -469,7 +471,7 @@ def test_custom_configurable_debouncing_thresholds():
     # Reading 3: Outside (2nd) -> Still EXIT_PENDING (needs 3!)
     res3 = asyncio.run(evaluate_patient_geofence_boundaries(
         user_id=user_id, lat=39.9060, lng=116.4000, accuracy_m=5.0,
-        timestamp=datetime.now(timezone.utc), config=custom_config
+        timestamp=t_base + timedelta(seconds=20), config=custom_config
     ))
     assert res3.zone_states[0]["state"] == BoundaryState.EXIT_PENDING.value
     assert len(res3.alerts_triggered) == 0
@@ -477,7 +479,56 @@ def test_custom_configurable_debouncing_thresholds():
     # Reading 4: Outside (3rd) -> BREACHED!
     res4 = asyncio.run(evaluate_patient_geofence_boundaries(
         user_id=user_id, lat=39.9070, lng=116.4000, accuracy_m=5.0,
-        timestamp=datetime.now(timezone.utc), config=custom_config
+        timestamp=t_base + timedelta(seconds=30), config=custom_config
     ))
     assert res4.zone_states[0]["state"] == BoundaryState.BREACHED.value
     assert len(res4.alerts_triggered) == 1
+
+
+def test_duplicate_and_out_of_order_geofence_packets_hold_state():
+    """Batch 4E: Duplicate (== last_evaluated_at) and out-of-order (< last_evaluated_at) telemetry must not
+    increment exit/re-entry counters, trigger false breaches, or falsely auto-resolve an active breach."""
+    client = TestClient(app)
+    user_id = "patient_geo_ooo_dup"
+    _grant_consent(client, user_id)
+    _create_circular_zone(client, user_id, "Home", 39.9000, 116.4000, 200.0)
+
+    t0 = datetime(2026, 10, 22, 10, 0, 0, tzinfo=timezone.utc)
+    t1 = datetime(2026, 10, 22, 10, 1, 0, tzinfo=timezone.utc)
+    t2 = datetime(2026, 10, 22, 10, 2, 0, tzinfo=timezone.utc)
+
+    # 1. Inside at t0 -> INSIDE; Outside at t1 -> EXIT_PENDING (1 of 2)
+    res0 = asyncio.run(evaluate_patient_geofence_boundaries(user_id, 39.9000, 116.4000, 5.0, t0))
+    assert res0.zone_states[0]["state"] == BoundaryState.INSIDE.value
+    res1 = asyncio.run(evaluate_patient_geofence_boundaries(user_id, 39.9050, 116.4000, 5.0, t1))
+    assert res1.zone_states[0]["state"] == BoundaryState.EXIT_PENDING.value
+    assert res1.zone_states[0]["consecutive_outside"] == 1
+
+    # 2. Duplicate retry of t1 -> MUST remain EXIT_PENDING with consecutive_outside == 1 (no false BREACHED!)
+    res_dup = asyncio.run(evaluate_patient_geofence_boundaries(user_id, 39.9050, 116.4000, 5.0, t1))
+    assert res_dup.zone_states[0]["state"] == BoundaryState.EXIT_PENDING.value
+    assert res_dup.zone_states[0]["consecutive_outside"] == 1
+    assert len(res_dup.alerts_triggered) == 0
+
+    # 3. Valid in-order t2 confirms BREACHED
+    res2 = asyncio.run(evaluate_patient_geofence_boundaries(user_id, 39.9060, 116.4000, 5.0, t2))
+    assert res2.zone_states[0]["state"] == BoundaryState.BREACHED.value
+    assert len(res2.alerts_triggered) == 1
+    breach_alert_id = res2.alerts_triggered[0].alert_id
+
+    # 4. Two delayed historical INSIDE packets (< t2) must NOT auto-resolve the active breach
+    res_old1 = asyncio.run(evaluate_patient_geofence_boundaries(user_id, 39.9000, 116.4000, 5.0, t0))
+    res_old2 = asyncio.run(evaluate_patient_geofence_boundaries(user_id, 39.9000, 116.4000, 5.0, t0 + timedelta(seconds=30)))
+    assert res_old1.zone_states[0]["state"] == BoundaryState.BREACHED.value
+    assert res_old2.zone_states[0]["state"] == BoundaryState.BREACHED.value
+    assert len(res_old1.alerts_resolved) == 0
+    assert len(res_old2.alerts_resolved) == 0
+
+    async def _check_alert():
+        async with async_session() as session:
+            alert = (
+                await session.execute(select(AlertRecordRow).where(AlertRecordRow.alert_id == breach_alert_id))
+            ).scalar_one()
+            assert alert.status == AlertStatus.PENDING.value
+
+    asyncio.run(_check_alert())

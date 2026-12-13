@@ -17,6 +17,7 @@ cognitive impairment, or distress.
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
+from datetime import datetime, timezone
 import math
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -118,13 +119,82 @@ class PersistentLoopDetector:
         """
         cfg = config or self.config
 
-        # 1. Filter points by GPS accuracy if available
+        # 1. Filter points by coordinate validity, GPS accuracy, UTC timestamp, and monotonic order
         valid_pts = []
+        t_secs = []
+        last_t_sec: Optional[float] = None
         for p in points:
-            acc = p.get("horizontal_accuracy_m")
-            if acc is not None and acc > cfg.max_horizontal_accuracy_m:
+            raw_lat = p.get("lat", p.get("latitude"))
+            raw_lng = p.get("lng", p.get("longitude"))
+            if raw_lat is None or raw_lng is None or isinstance(raw_lat, bool) or isinstance(raw_lng, bool):
                 continue
-            valid_pts.append(p)
+            try:
+                lat_f = float(raw_lat)
+                lng_f = float(raw_lng)
+            except (TypeError, ValueError):
+                continue
+            if not (math.isfinite(lat_f) and math.isfinite(lng_f)):
+                continue
+            if not (-90.0 <= lat_f <= 90.0 and -180.0 <= lng_f <= 180.0):
+                continue
+
+            acc = p.get("horizontal_accuracy_m")
+            if acc is not None:
+                if isinstance(acc, bool):
+                    continue
+                try:
+                    acc_f = float(acc)
+                except (TypeError, ValueError):
+                    continue
+                if not math.isfinite(acc_f) or acc_f < 0.0 or acc_f > cfg.max_horizontal_accuracy_m:
+                    continue
+
+            t_raw = p.get("timestamp")
+            t_sec: Optional[float] = None
+            if isinstance(t_raw, (int, float)) and not isinstance(t_raw, bool):
+                t_cand = float(t_raw)
+                if math.isfinite(t_cand):
+                    t_sec = t_cand
+            elif isinstance(t_raw, datetime):
+                dt_utc = t_raw.replace(tzinfo=timezone.utc) if t_raw.tzinfo is None else t_raw.astimezone(timezone.utc)
+                t_sec = float(dt_utc.timestamp())
+            elif t_raw is not None:
+                try:
+                    import pandas as pd
+                    ts_parsed = pd.Timestamp(t_raw)
+                    if not pd.isna(ts_parsed):
+                        ts_utc = ts_parsed.tz_localize("UTC") if ts_parsed.tzinfo is None else ts_parsed.tz_convert("UTC")
+                        t_sec = float(ts_utc.timestamp())
+                except Exception:
+                    t_sec = None
+
+            if t_sec is None or not math.isfinite(t_sec):
+                continue
+
+            if last_t_sec is not None:
+                if t_sec < last_t_sec:
+                    return LoopEvidence(
+                        is_looping=False,
+                        confidence=0.0,
+                        loop_cycles=0.0,
+                        duration_sec=0.0,
+                        path_distance_m=0.0,
+                        straight_line_displacement_m=0.0,
+                        mean_speed_mps=0.0,
+                        radius_of_gyration_m=0.0,
+                        closure_ratio=0.0,
+                        net_rotation_deg=0.0,
+                        total_angular_change_deg=0.0,
+                        revisit_count=0,
+                        pattern="INSUFFICIENT_HISTORY",
+                        reason="Out-of-order timestamps detected; cannot evaluate loop geometry.",
+                    )
+                if t_sec == last_t_sec:
+                    continue
+
+            last_t_sec = t_sec
+            valid_pts.append((lat_f, lng_f))
+            t_secs.append(t_sec)
 
         n_pts = len(valid_pts)
         if n_pts < cfg.min_points:
@@ -146,23 +216,8 @@ class PersistentLoopDetector:
             )
 
         # 2. Extract arrays
-        lats = np.array([float(p.get("lat", p.get("latitude", 0.0))) for p in valid_pts], dtype=np.float64)
-        lons = np.array([float(p.get("lng", p.get("longitude", 0.0))) for p in valid_pts], dtype=np.float64)
-
-        # Parse timestamps into epoch seconds
-        raw_ts = [p.get("timestamp") for p in valid_pts]
-        t_secs = []
-        for t in raw_ts:
-            if hasattr(t, "timestamp"):
-                t_secs.append(float(t.timestamp()))
-            elif isinstance(t, (int, float)):
-                t_secs.append(float(t))
-            else:
-                try:
-                    import pandas as pd
-                    t_secs.append(float(pd.to_datetime(t).timestamp()))
-                except Exception:
-                    t_secs.append(0.0)
+        lats = np.array([pt[0] for pt in valid_pts], dtype=np.float64)
+        lons = np.array([pt[1] for pt in valid_pts], dtype=np.float64)
 
         t_arr = np.array(t_secs, dtype=np.float64)
         duration_sec = float(t_arr[-1] - t_arr[0])

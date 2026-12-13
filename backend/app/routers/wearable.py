@@ -9,12 +9,18 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
 from sqlalchemy import select, desc
 
 from app.db import async_session, WearableReadingRow
-from app.models import WearableMetrics, WearState
+from app.models import WearableMetrics, WearState, validate_safe_identifier
+from app.routers.consent import is_consented
+from app.services.auth_service import (
+    AuthenticatedActor,
+    authorize_patient_access,
+    get_current_actor,
+)
 from ml.src.heart_rate import (
     evaluate_heart_rate,
     load_user_baseline_from_db,
@@ -24,6 +30,13 @@ from ml.src.heart_rate import (
 router = APIRouter()
 
 
+def _validate_path_id(value: str, field_name: str = "user_id") -> str:
+    try:
+        return validate_safe_identifier(value, field_name)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+
+
 class LatestWearableResponse(BaseModel):
     status: str
     user_id: str
@@ -31,20 +44,28 @@ class LatestWearableResponse(BaseModel):
     raw_reading: Optional[Dict[str, Any]] = None
     age_seconds: Optional[float] = None
     is_stale: bool = False
+    freshness_timeout_sec: float = DEFAULT_HR_CONFIG.freshness_timeout_sec
     evidence: Optional[Dict[str, Any]] = None
     message: Optional[str] = None
 
 
 @router.get("/{user_id}/latest", response_model=LatestWearableResponse)
-async def get_latest_wearable_reading(user_id: str):
+async def get_latest_wearable_reading(
+    user_id: str,
+    actor: AuthenticatedActor = Depends(get_current_actor),
+):
     """
     Retrieve the most recent biometric wearable reading and physiological evaluation for a patient.
     """
+    user_id = _validate_path_id(user_id, "user_id")
+    await authorize_patient_access(actor, user_id, action="read_patient_data")
+    if not actor.is_legacy_dev and not await is_consented(user_id):
+        raise HTTPException(status_code=403, detail="Consent not granted or revoked for this patient.")
     async with async_session() as session:
         query = (
             select(WearableReadingRow)
             .where(WearableReadingRow.user_id == user_id)
-            .order_by(desc(WearableReadingRow.timestamp))
+            .order_by(desc(WearableReadingRow.timestamp), desc(WearableReadingRow.id))
             .limit(1)
         )
         result = await session.execute(query)
@@ -109,6 +130,7 @@ async def get_latest_wearable_reading(user_id: str):
         raw_reading=raw_reading,
         age_seconds=round(age_sec, 1),
         is_stale=is_stale,
+        freshness_timeout_sec=DEFAULT_HR_CONFIG.freshness_timeout_sec,
         evidence=evidence.to_dict() if evidence else None,
         message=None,
     )
@@ -118,15 +140,20 @@ async def get_latest_wearable_reading(user_id: str):
 async def get_wearable_history(
     user_id: str,
     limit: int = Query(50, ge=1, le=200, description="Max readings to return"),
+    actor: AuthenticatedActor = Depends(get_current_actor),
 ):
     """
     Retrieve historical biometric readings for a patient ordered from newest to oldest.
     """
+    user_id = _validate_path_id(user_id, "user_id")
+    await authorize_patient_access(actor, user_id, action="read_patient_data")
+    if not actor.is_legacy_dev and not await is_consented(user_id):
+        raise HTTPException(status_code=403, detail="Consent not granted or revoked for this patient.")
     async with async_session() as session:
         query = (
             select(WearableReadingRow)
             .where(WearableReadingRow.user_id == user_id)
-            .order_by(desc(WearableReadingRow.timestamp))
+            .order_by(desc(WearableReadingRow.timestamp), desc(WearableReadingRow.id))
             .limit(limit)
         )
         result = await session.execute(query)
