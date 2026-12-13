@@ -713,6 +713,7 @@ def test_b13_erasure_strict_auth_rollback_and_concurrency(monkeypatch):
 def test_b13_webhook_concurrency_retry_storm_suppression_and_shutdown(monkeypatch):
     monkeypatch.setenv("APP_ENV", "production")
     monkeypatch.setenv("JWT_SECRET", "b13_prod_secret_key_at_least_32_bytes_long!")
+    monkeypatch.setenv("BACKUP_ENCRYPTION_KEY", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
     monkeypatch.setenv("EXTERNAL_ALERT_WEBHOOK_URL", "http://insecure.example.org/hook")
     with pytest.raises(RuntimeError, match="https://"):
         app_config.validate_startup_config()

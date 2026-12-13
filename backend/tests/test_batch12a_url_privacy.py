@@ -113,8 +113,9 @@ def _create_active_session(client: TestClient, patient_id: str, comp_lat: float,
     sid = create_res.json()["session_id"]
     token = create_res.json()["invite_token"]
     consent_res = client.post(
-        f"/api/companion/invite/{token}/consent",
+        "/api/companion/invite/consent",
         json={"granted": True, "companion_alias": "Trusted Companion"},
+        headers={"X-Companion-Token": token},
     )
     assert consent_res.status_code == 200
     loc_res = client.post(

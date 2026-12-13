@@ -9,6 +9,7 @@ from sqlalchemy import select
 from app.config import get_ws_allowed_origins, is_auth_required, is_https_enforced
 from app.db import async_session, ConsentRecordRow
 from app.models import validate_safe_identifier
+from app.services.auth_service import is_request_https
 
 router = APIRouter()
 
@@ -57,11 +58,9 @@ async def _authorize_ws_user(
             await websocket.close(code=1008, reason="Origin not allowed")
             return None
 
-    # Validate HTTPS/WSS in production
+    # Validate HTTPS/WSS in production (honoring X-Forwarded-Proto only from trusted proxy IPs)
     if is_https_enforced():
-        forwarded = (websocket.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
-        scheme = forwarded or (websocket.url.scheme or "").lower()
-        if scheme not in ("https", "wss"):
+        if not is_request_https(websocket):
             await websocket.close(code=1008, reason="WSS required in production")
             return None
 

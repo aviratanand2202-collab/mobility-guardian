@@ -58,6 +58,7 @@ def _db():
 def _clean_prod_env(monkeypatch):
     monkeypatch.setenv("APP_ENV", "production")
     monkeypatch.setenv("JWT_SECRET", _PROD_JWT_SECRET)
+    monkeypatch.setenv("BACKUP_ENCRYPTION_KEY", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
     monkeypatch.setenv("CORS_ALLOWED_ORIGINS", "https://care.example.org")
     monkeypatch.setenv("WS_ALLOWED_ORIGINS", "https://care.example.org")
     monkeypatch.setenv("ENFORCE_HTTPS", "true")

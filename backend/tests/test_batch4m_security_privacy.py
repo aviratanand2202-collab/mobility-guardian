@@ -208,8 +208,9 @@ def test_consent_revocation_terminates_active_and_pending_companion_sessions(cli
 
     # Activate session & post initial location
     assert client.post(
-        f"/api/companion/invite/{token}/consent",
+        "/api/companion/invite/consent",
         json={"granted": True, "companion_alias": "Trusted Helper"},
+        headers={"X-Companion-Token": token},
     ).status_code == 200
     assert client.post(
         f"/api/companion/sessions/{sid}/location",
@@ -221,10 +222,15 @@ def test_consent_revocation_terminates_active_and_pending_companion_sessions(cli
         client, uid, guardian_granted=True, end_user_applicable=True, end_user_granted=False
     ).status_code == 200
 
-    assert client.get(f"/api/companion/invite/{token}").status_code in (400, 403)
     assert client.post(
-        f"/api/companion/invite/{token}/consent",
+        "/api/companion/invite/inspect",
+        json={},
+        headers={"X-Companion-Token": token},
+    ).status_code in (400, 403)
+    assert client.post(
+        "/api/companion/invite/consent",
         json={"granted": True},
+        headers={"X-Companion-Token": token},
     ).status_code in (400, 403)
     assert client.post(
         f"/api/companion/sessions/{sid}/location",
@@ -253,10 +259,10 @@ def test_companion_token_redacted_when_active_and_temp_personal_id_hidden(client
     sid = create_res.json()["session_id"]
     token = create_res.json()["invite_token"]
 
-    # While PENDING_INVITE, caregiver UI needs invite_token to build shareable link
+    # Active session polling never exposes hashed/raw invite_token
     pending_active = client.get(f"/api/companion/sessions/active/{uid}").json()["active_session"]
     assert pending_active["status"] == "PENDING_INVITE"
-    assert pending_active["invite_token"] == token
+    assert pending_active["invite_token"] is None
 
     # Even if DB row has a companion_user_id on a temporary trusted_companion session, never leak it
     async def _seed_temp_comp_id():
@@ -273,8 +279,9 @@ def test_companion_token_redacted_when_active_and_temp_personal_id_hidden(client
     asyncio.run(_seed_temp_comp_id())
 
     assert client.post(
-        f"/api/companion/invite/{token}/consent",
+        "/api/companion/invite/consent",
         json={"granted": True, "companion_alias": "Guest Friend"},
+        headers={"X-Companion-Token": token},
     ).status_code == 200
 
     # Once ACTIVE, polling /sessions/active MUST redact live bearer token & hide temporary guest ID
@@ -290,7 +297,7 @@ def test_companion_token_redacted_when_active_and_temp_personal_id_hidden(client
     ).status_code == 401
     assert client.post(
         f"/api/companion/sessions/{sid}/stop-sharing",
-        params={"companion_token": "forged_token"},
+        headers={"X-Companion-Token": "forged_token"},
     ).status_code == 401
 
 

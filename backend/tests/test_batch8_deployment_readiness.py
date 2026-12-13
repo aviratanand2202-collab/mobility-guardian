@@ -60,6 +60,7 @@ def test_b8_startup_config_fail_closed_and_redacts_secrets(monkeypatch, caplog):
     monkeypatch.setenv("APP_ENV", "development")
     monkeypatch.setenv("MOBILITY_ENV", "production")
     monkeypatch.setenv("WS_ALLOWED_ORIGINS", "https://care.example.org")
+    monkeypatch.setenv("BACKUP_ENCRYPTION_KEY", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
     with caplog.at_level(logging.INFO):
         summary = app_config.validate_startup_config()
 

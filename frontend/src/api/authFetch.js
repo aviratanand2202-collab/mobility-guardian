@@ -66,6 +66,8 @@ export function installAuthFetchWrapper(onAuthLost) {
     const isAuthRoute = urlStr.startsWith('/api/auth/')
     const isGuestCompanionRoute =
       urlStr.startsWith('/api/companion/invite/') ||
+      urlStr === '/api/companion/invite/inspect' ||
+      urlStr === '/api/companion/invite/consent' ||
       urlStr.includes('/stop-sharing') ||
       (urlStr.startsWith('/api/companion/sessions/') && urlStr.endsWith('/location'))
 

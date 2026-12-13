@@ -32,10 +32,7 @@ if (-not $BashPath) {
     exit 1
 }
 
-# Default to demo_app.db if DATABASE_PATH is not explicitly supplied
-if (-not $env:DATABASE_PATH) {
-    $env:DATABASE_PATH = Join-Path $PSScriptRoot "backend\app\data\demo_app.db"
-}
-
+# Delegate environment configuration and dual-server startup cleanly to dev_up.sh
+# so dev_up.ps1, dev_up.bat, and dev_up.sh behave identically.
 Set-Location $PSScriptRoot
 & $BashPath "$PSScriptRoot/dev_up.sh" @args
