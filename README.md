@@ -48,7 +48,9 @@ To launch both the backend (FastAPI) and frontend (React/Vite) development serve
 dev_up.bat
 ```
 
-> **Note**: Both launchers automatically default to `backend/app/data/demo_app.db` with ML shadow inference disabled by default. This isolates demo sessions and guarantees baseline databases remain unmutated.
+> **Local Development vs. Production Configuration**:
+> - **Local Dev Launchers (`dev_up.sh`, `dev_up.ps1`, `dev_up.bat`):** Bind strictly to loopback (`127.0.0.1:8000` backend, `127.0.0.1:5173` Vite), add the repository root to `PYTHONPATH`, default `APP_ENV=development` and `ALLOW_UNAUTHENTICATED_DEV=true` for immediate local preview (override with `ALLOW_UNAUTHENTICATED_DEV=false` and `backend/scripts/seed_demo_auth.py` to test Login/RBAC), and select `backend/app/data/demo_app.db` if present (falling back to existing `backend/app/data/app.db` when `demo_app.db` does not exist).
+> - **Production (`APP_ENV=production`):** Defaults fail-closed in `backend/app/config.py` — `ALLOW_UNAUTHENTICATED_DEV` and `ENABLE_DEV_SIMULATION` are unconditionally ignored (`False`), and strong `JWT_SECRET`, HTTPS/WSS, and explicit `CORS_ALLOWED_ORIGINS` / `WS_ALLOWED_ORIGINS` are enforced. See `docs/deployment.md` and `.env.production.example`.
 
 ### Demonstrating Live Telemetry & Movement
 
@@ -80,7 +82,9 @@ uvicorn app.main:app --reload
 cd frontend && npm install && npm run dev
 ```
 
-## Current sprint
+## Documentation & Technical Handoff
 
-See `docs/roadmap.md` for phase breakdown and `docs/limitations.md` for
-known system limitations and future work.
+- [Care Ontology & Clinical-to-Home Architecture](docs/care_ontology_architecture.md)
+- [Production Deployment & Operations Guide](docs/deployment.md)
+- [Final Verification Record](docs/verification_record.md)
+- [Roadmap](docs/roadmap.md) and [System Limitations](docs/limitations.md)

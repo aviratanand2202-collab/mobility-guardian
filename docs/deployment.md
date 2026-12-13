@@ -7,13 +7,14 @@ Mobility Guardian is architected as a **single-process, single-worker** backend 
 ## 1. Prerequisites & Build
 
 ### Backend
+> **Note:** Both `backend/requirements.lock` and `ml/requirements.lock` are currently required to start `app.main` (even when `ENABLE_ML_INFERENCE_ENGINE=false`), because `backend/app/services/safe_zone_service.py` imports `ml.src.geofence` / `ml.src.profile`, which requires `numpy`.
+
 ```bash
 cd backend
 python -m venv .venv
 source .venv/bin/activate   # Windows: .venv\Scripts\activate
-pip install -r requirements.txt
-# If enabling shadow ML inference (ENABLE_ML_INFERENCE_ENGINE=true):
-pip install -r ../ml/requirements.txt
+pip install --require-hashes -r requirements.lock
+pip install --require-hashes -r ../ml/requirements.lock
 ```
 
 ### Frontend Production Bundle
@@ -32,6 +33,7 @@ See [`.env.production.example`](../.env.production.example).
 |---|---|---|
 | `APP_ENV` | `production` | Defaults fail-closed to `production` if unset or conflicting with `MOBILITY_ENV`. |
 | `JWT_SECRET` | `>= 32` UTF-8 bytes | Startup fails closed if missing or shorter than 32 bytes. |
+| `AUDIT_HMAC_KEY` | `>= 32` UTF-8 bytes | Dedicated key for `audit_events.patient_ref_hmac`. Startup fails closed if set to a placeholder or shorter than 32 bytes; if unset, falls back deterministically to `JWT_SECRET` with a warning. Keep separate from `JWT_SECRET` so JWT rotation does not break audit lookups; when migrating an existing DB that used the `JWT_SECRET` fallback, set `AUDIT_HMAC_KEY` to the prior `JWT_SECRET` value (or re-index `audit_events.patient_ref_hmac`) before rotating `JWT_SECRET`. |
 | `CORS_ALLOWED_ORIGINS` | Explicit HTTPS origin(s) | Wildcard `*` is rejected. |
 | `WS_ALLOWED_ORIGINS` | Explicit HTTPS/WSS origin(s) | Defaults to `CORS_ALLOWED_ORIGINS` if unset; wildcard `*` rejected. |
 | `ALLOW_PUBLIC_REGISTRATION` | `false` (default) or `true` | Disabled by default in production; prefer `backend/scripts/provision_user.py`. |
@@ -53,12 +55,14 @@ Start the backend bound to localhost with a **single worker** and `--proxy-heade
 ```bash
 PYTHONPATH=.
 cd backend
-uvicorn app.main:app --host 127.0.0.1 --port 8000 --proxy-headers
+uvicorn app.main:app --host 127.0.0.1 --port 8000 --workers 1 --proxy-headers --forwarded-allow-ips=127.0.0.1
 ```
 
+A reference Nginx reverse-proxy template is provided at [`deploy/nginx/mobility-guardian.conf.template`](../deploy/nginx/mobility-guardian.conf.template). Replace `<SERVER_NAME>`, `<SSL_CERT_PATH>`, `<SSL_KEY_PATH>`, and `<FRONTEND_DIST_PATH>` before enabling.
+
 Reverse proxy requirements:
-- Terminate TLS (`HTTPS` / `WSS`) and forward `X-Forwarded-Proto: https` and `Host`.
-- Serve `frontend/dist/` statically at `/`.
+- Terminate TLS (`HTTPS` / `WSS`) and overwrite `X-Forwarded-Proto` (`$scheme`), `X-Real-IP`, `X-Forwarded-For`, and `Host` (matching `TRUSTED_PROXY_IPS=127.0.0.1,::1`).
+- Serve `frontend/dist/` statically at `/` with matching security headers (`HSTS`, `CSP`, `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`) and block dotfiles/internal directories/DB/backup files.
 - Proxy `/api/*` and `/ws/*` (with WebSocket `Upgrade` / `Connection: upgrade` headers and long read timeouts) to `http://127.0.0.1:8000`.
 
 ### Provisioning Initial Primary Guardian & Devices
