@@ -25,9 +25,15 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import json
 import logging
+from pathlib import Path
+import sys
 from typing import Any, Optional, Union
 
 from sqlalchemy import select
+
+_REPO_ROOT = Path(__file__).resolve().parent.parent.parent.parent
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
 
 from app.db import ConsentRecordRow, SafeZoneRow, async_session, init_db
 from app.models import SafeZoneGeometryType

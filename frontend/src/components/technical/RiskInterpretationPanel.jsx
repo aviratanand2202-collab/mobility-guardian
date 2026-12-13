@@ -206,13 +206,16 @@ export default function RiskInterpretationPanel({
     stage3Class = 'trace-badge-neutral'
   }
 
-  // Stage 4: Alert Decision
-  const hasAlert = operationalTier === 'SUSPICIOUS' || operationalTier === 'CRITICAL' || alertsCount > 0
-  let stage4Status = hasAlert ? 'ALERT GENERATED' : 'NO ALERT'
-  let stage4Text = hasAlert
-    ? `${operationalTier === 'CRITICAL' ? 'Tier 3 (CRITICAL)' : 'Tier 2 (SUSPICIOUS)'} Alert Dispatched`
+  // Stage 4: Alert Decision (distinguish actual persisted alerts from unpersisted urgency)
+  const hasPersistedAlert = alertsCount > 0
+  const hasAlert = operationalTier === 'SUSPICIOUS' || operationalTier === 'CRITICAL' || hasPersistedAlert
+  let stage4Status = hasPersistedAlert ? 'ALERT GENERATED' : hasAlert ? 'NO PERSISTED ALERT' : 'NO ALERT'
+  let stage4Text = hasPersistedAlert
+    ? `${operationalTier === 'CRITICAL' ? 'Tier 3 (CRITICAL)' : 'Tier 2 (SUSPICIOUS)'} (${alertsCount} Persisted)`
+    : hasAlert
+    ? `${operationalTier === 'CRITICAL' ? 'Tier 3 (CRITICAL)' : 'Tier 2 (SUSPICIOUS)'} — 0 Persisted Alerts`
     : 'Score < 65.0 (Quiescent / Normal Transit)'
-  let stage4Class = hasAlert ? 'trace-badge-danger' : 'trace-badge-success'
+  let stage4Class = hasPersistedAlert ? 'trace-badge-danger' : hasAlert ? 'trace-badge-amber' : 'trace-badge-success'
 
   return (
     <div className="risk-interpretation-panel" data-testid="risk-interpretation-panel">
@@ -524,6 +527,29 @@ export default function RiskInterpretationPanel({
                 <li>
                   <strong>Authoritative Status:</strong> The operational tier (<strong>{operationalTier}</strong>) remains
                   authoritative for all notifications and polling decisions.
+                </li>
+              </ul>
+            </div>
+          ) : isWindowEvaluated && (mlDecision === 'CRITICAL' || mlDecision === 'SUSPICIOUS' || (calProb != null && calProb >= 0.5)) && (operationalTier === 'SUSPICIOUS' || operationalTier === 'CRITICAL') ? (
+            /* Case 2b: Both Observational ML and Operational Engine independently flag elevated risk */
+            <div className="rationale-content-block">
+              <div className="rationale-alert-banner banner-divergent">
+                ⚠️ <strong>Concordant Elevated Risk Evaluation:</strong> Both Observational ML ({mlDecision}
+                {calProb != null ? `, ${(calProb * 100).toFixed(1)}%` : ''}) and the Operational Risk Engine (
+                {operationalTier}, {operationalScore != null ? operationalScore.toFixed(1) : '--'}/100) flagged elevated risk.
+              </div>
+              <ul className="rationale-bullet-list">
+                <li>
+                  <strong>Observational ML Window:</strong> Evaluated window classified as{' '}
+                  <span className="mono font-bold">{mlDecision}</span>
+                  {calProb != null ? ` (${(calProb * 100).toFixed(1)}% outlier probability)` : ''}.
+                </li>
+                <li>
+                  <strong>Authoritative Operational Status:</strong> Operational tier is{' '}
+                  <strong>{operationalTier}</strong> ({operationalScore != null ? operationalScore.toFixed(1) : '--'}/100);{' '}
+                  {alertsCount > 0
+                    ? `${alertsCount} caregiver alert(s) persisted on file.`
+                    : '0 persisted caregiver alerts on file for this session.'}
                 </li>
               </ul>
             </div>

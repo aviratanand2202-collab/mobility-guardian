@@ -166,8 +166,12 @@ def test_companion_invite_details_and_privacy(client):
     )
     invite_token = create_res.json()["invite_token"]
 
-    # Companion views invite
-    res = client.get(f"/api/companion/invite/{invite_token}")
+    # Companion views invite via X-Companion-Token header
+    res = client.post(
+        "/api/companion/invite/inspect",
+        json={},
+        headers={"X-Companion-Token": invite_token},
+    )
     assert res.status_code == 200
     data = res.json()
     assert data["status"] == "PENDING_INVITE"
@@ -197,8 +201,9 @@ def test_companion_consent_and_location_lifecycle(client):
 
     # 2. Companion explicitly grants consent
     consent_res = client.post(
-        f"/api/companion/invite/{invite_token}/consent",
+        "/api/companion/invite/consent",
         json={"granted": True, "companion_alias": "Friend Sarah"},
+        headers={"X-Companion-Token": invite_token},
     )
     assert consent_res.status_code == 200
     assert consent_res.json()["status"] == "ACTIVE"
@@ -260,14 +265,15 @@ def test_companion_stop_sharing(client):
     invite_token = create_res.json()["invite_token"]
 
     client.post(
-        f"/api/companion/invite/{invite_token}/consent",
+        "/api/companion/invite/consent",
         json={"granted": True},
+        headers={"X-Companion-Token": invite_token},
     )
 
     # Companion stops sharing
     stop_res = client.post(
         f"/api/companion/sessions/{session_id}/stop-sharing",
-        params={"companion_token": invite_token},
+        headers={"X-Companion-Token": invite_token},
     )
     assert stop_res.status_code == 200
     assert stop_res.json()["status"] == "revoked"
@@ -294,8 +300,9 @@ def test_caregiver_ends_session(client):
     invite_token = create_res.json()["invite_token"]
 
     client.post(
-        f"/api/companion/invite/{invite_token}/consent",
+        "/api/companion/invite/consent",
         json={"granted": True},
+        headers={"X-Companion-Token": invite_token},
     )
 
     # Caregiver ends session
@@ -628,8 +635,9 @@ def test_companion_location_ignores_duplicate_and_out_of_order_updates(client):
     invite_token = create_res.json()["invite_token"]
 
     consent_res = client.post(
-        f"/api/companion/invite/{invite_token}/consent",
+        "/api/companion/invite/consent",
         json={"granted": True, "companion_alias": "Friend Alex"},
+        headers={"X-Companion-Token": invite_token},
     )
     assert consent_res.status_code == 200
 

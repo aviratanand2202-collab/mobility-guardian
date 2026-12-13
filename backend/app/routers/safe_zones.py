@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import json
+import math
 from typing import List, Optional
 from uuid import uuid4
 
@@ -20,10 +21,12 @@ from app.db import async_session, AlertRecordRow, ConsentRecordRow, GeofenceStat
 from app.models import (
     AlertStatus,
     BoundaryState,
+    SafeZoneCategory,
     SafeZoneCreate,
     SafeZoneUpdate,
     SafeZoneResponse,
     SafeZoneGeometryType,
+    normalize_safe_zone_category,
     validate_safe_identifier,
 )
 from app.routers.consent import is_consented
@@ -32,6 +35,7 @@ from app.services.auth_service import (
     authorize_patient_access,
     get_current_actor,
 )
+from app.services.telemetry_monitor import get_patient_op_lock
 from app.state_machines.geofence_boundary import (
     _push_pending_ws_alerts_safe,
     _resolve_alert_if_pending,
@@ -62,6 +66,7 @@ def _row_to_response(row: SafeZoneRow) -> SafeZoneResponse:
         user_id=row.user_id,
         name=row.name,
         description=row.description,
+        category=normalize_safe_zone_category(getattr(row, "category", None), allow_fallback=True),
         geometry_type=SafeZoneGeometryType(row.geometry_type),
         center_lat=row.center_lat,
         center_lng=row.center_lng,
@@ -88,10 +93,15 @@ def _validate_geometry(
                 status_code=422,
                 detail="Circular safe zone requires both 'center_lat' and 'center_lng'.",
             )
-        if radius_m is None or radius_m <= 0:
+        if not (math.isfinite(center_lat) and math.isfinite(center_lng)):
             raise HTTPException(
                 status_code=422,
-                detail="Circular safe zone requires a positive 'radius_m' (> 0).",
+                detail="Circular safe zone coordinates must be finite numbers.",
+            )
+        if radius_m is None or not math.isfinite(radius_m) or radius_m <= 0:
+            raise HTTPException(
+                status_code=422,
+                detail="Circular safe zone requires a finite positive 'radius_m' (> 0).",
             )
         try:
             CircularSafeArea(
@@ -119,10 +129,17 @@ def _validate_geometry(
                     detail=f"Polygon vertex at index {idx} must be a [latitude, longitude] pair.",
                 )
             lat, lng = pt[0], pt[1]
-            if not (-90.0 <= lat <= 90.0 and -180.0 <= lng <= 180.0):
+            if not (
+                isinstance(lat, (int, float))
+                and isinstance(lng, (int, float))
+                and math.isfinite(lat)
+                and math.isfinite(lng)
+                and -90.0 <= lat <= 90.0
+                and -180.0 <= lng <= 180.0
+            ):
                 raise HTTPException(
                     status_code=422,
-                    detail=f"Polygon vertex at index {idx} has out-of-range coordinates: [{lat}, {lng}].",
+                    detail=f"Polygon vertex at index {idx} has invalid or out-of-range coordinates: [{lat}, {lng}].",
                 )
         try:
             vertices_tuples = [(float(pt[0]), float(pt[1])) for pt in polygon_vertices]
@@ -179,6 +196,7 @@ async def create_safe_zone(
         user_id=user_id,
         name=payload.name,
         description=payload.description,
+        category=payload.category.value,
         geometry_type=payload.geometry_type.value,
         center_lat=payload.center_lat if payload.geometry_type == SafeZoneGeometryType.CIRCLE else None,
         center_lng=payload.center_lng if payload.geometry_type == SafeZoneGeometryType.CIRCLE else None,
@@ -189,14 +207,20 @@ async def create_safe_zone(
         updated_at=now,
     )
 
-    async with async_session() as session:
-        session.add(row)
-        await session.execute(
-            update(ConsentRecordRow)
-            .where(ConsentRecordRow.user_id == user_id)
-            .values(safe_zones_managed=True)
-        )
-        await session.commit()
+    async with get_patient_op_lock(user_id):
+        if not await is_consented(user_id):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Consent not granted for this patient. Record consent before configuring safe zones.",
+            )
+        async with async_session() as session:
+            session.add(row)
+            await session.execute(
+                update(ConsentRecordRow)
+                .where(ConsentRecordRow.user_id == user_id)
+                .values(safe_zones_managed=True)
+            )
+            await session.commit()
 
     return _row_to_response(row)
 
@@ -339,97 +363,105 @@ async def update_safe_zone(
         )
 
     pending_ws: list[dict] = []
-    async with async_session() as session:
-        result = await session.execute(
-            select(SafeZoneRow).where(
-                SafeZoneRow.zone_id == zone_id,
-                SafeZoneRow.user_id == user_id,
-            )
-        )
-        row = result.scalar_one_or_none()
-
-        if row is None:
+    async with get_patient_op_lock(user_id):
+        if not await is_consented(user_id):
             raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail=f"Safe zone '{zone_id}' not found for patient '{user_id}'.",
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Consent not granted for this patient.",
             )
-
-        existing_vertices = (
-            json.loads(row.polygon_vertices_json) if row.polygon_vertices_json else None
-        )
-
-        # Determine effective values after update
-        new_name = payload.name if payload.name is not None else row.name
-        new_geom_type = (
-            payload.geometry_type
-            if payload.geometry_type is not None
-            else SafeZoneGeometryType(row.geometry_type)
-        )
-        new_lat = payload.center_lat if payload.center_lat is not None else row.center_lat
-        new_lng = payload.center_lng if payload.center_lng is not None else row.center_lng
-        new_radius = payload.radius_m if payload.radius_m is not None else row.radius_m
-        new_vertices = (
-            payload.polygon_vertices
-            if payload.polygon_vertices is not None
-            else existing_vertices
-        )
-
-        _validate_geometry(
-            name=new_name,
-            geometry_type=new_geom_type,
-            center_lat=new_lat,
-            center_lng=new_lng,
-            radius_m=new_radius,
-            polygon_vertices=new_vertices,
-        )
-
-        geometry_changed = (
-            new_geom_type.value != row.geometry_type
-            or (
-                new_geom_type == SafeZoneGeometryType.CIRCLE
-                and (
-                    new_lat != row.center_lat
-                    or new_lng != row.center_lng
-                    or new_radius != row.radius_m
+        async with async_session() as session:
+            result = await session.execute(
+                select(SafeZoneRow).where(
+                    SafeZoneRow.zone_id == zone_id,
+                    SafeZoneRow.user_id == user_id,
                 )
             )
-            or (
-                new_geom_type == SafeZoneGeometryType.POLYGON
-                and new_vertices != existing_vertices
+            row = result.scalar_one_or_none()
+
+            if row is None:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail=f"Safe zone '{zone_id}' not found for patient '{user_id}'.",
+                )
+
+            existing_vertices = (
+                json.loads(row.polygon_vertices_json) if row.polygon_vertices_json else None
             )
-        )
-        enabled_changed = (
-            payload.is_enabled is not None and bool(payload.is_enabled) != bool(row.is_enabled)
-        )
 
-        row.name = new_name
-        if payload.description is not None:
-            row.description = payload.description
-        row.geometry_type = new_geom_type.value
-
-        if new_geom_type == SafeZoneGeometryType.CIRCLE:
-            row.center_lat = new_lat
-            row.center_lng = new_lng
-            row.radius_m = new_radius
-            row.polygon_vertices_json = None
-        else:
-            row.center_lat = None
-            row.center_lng = None
-            row.radius_m = None
-            row.polygon_vertices_json = json.dumps(new_vertices)
-
-        if payload.is_enabled is not None:
-            row.is_enabled = payload.is_enabled
-
-        now = datetime.now(timezone.utc)
-        row.updated_at = now
-        if geometry_changed or enabled_changed:
-            pending_ws = await _clear_zone_breach_state(
-                session, user_id, zone_id, now, delete_state=False
+            # Determine effective values after update
+            new_name = payload.name if payload.name is not None else row.name
+            new_geom_type = (
+                payload.geometry_type
+                if payload.geometry_type is not None
+                else SafeZoneGeometryType(row.geometry_type)
             )
-        await session.commit()
+            new_lat = payload.center_lat if payload.center_lat is not None else row.center_lat
+            new_lng = payload.center_lng if payload.center_lng is not None else row.center_lng
+            new_radius = payload.radius_m if payload.radius_m is not None else row.radius_m
+            new_vertices = (
+                payload.polygon_vertices
+                if payload.polygon_vertices is not None
+                else existing_vertices
+            )
 
-        resp_model = _row_to_response(row)
+            _validate_geometry(
+                name=new_name,
+                geometry_type=new_geom_type,
+                center_lat=new_lat,
+                center_lng=new_lng,
+                radius_m=new_radius,
+                polygon_vertices=new_vertices,
+            )
+
+            geometry_changed = (
+                new_geom_type.value != row.geometry_type
+                or (
+                    new_geom_type == SafeZoneGeometryType.CIRCLE
+                    and (
+                        new_lat != row.center_lat
+                        or new_lng != row.center_lng
+                        or new_radius != row.radius_m
+                    )
+                )
+                or (
+                    new_geom_type == SafeZoneGeometryType.POLYGON
+                    and new_vertices != existing_vertices
+                )
+            )
+            enabled_changed = (
+                payload.is_enabled is not None and bool(payload.is_enabled) != bool(row.is_enabled)
+            )
+
+            row.name = new_name
+            if payload.description is not None:
+                row.description = payload.description
+            if payload.category is not None:
+                row.category = payload.category.value
+            row.geometry_type = new_geom_type.value
+
+            if new_geom_type == SafeZoneGeometryType.CIRCLE:
+                row.center_lat = new_lat
+                row.center_lng = new_lng
+                row.radius_m = new_radius
+                row.polygon_vertices_json = None
+            else:
+                row.center_lat = None
+                row.center_lng = None
+                row.radius_m = None
+                row.polygon_vertices_json = json.dumps(new_vertices)
+
+            if payload.is_enabled is not None:
+                row.is_enabled = payload.is_enabled
+
+            now = datetime.now(timezone.utc)
+            row.updated_at = now
+            if geometry_changed or enabled_changed:
+                pending_ws = await _clear_zone_breach_state(
+                    session, user_id, zone_id, now, delete_state=False
+                )
+            await session.commit()
+
+            resp_model = _row_to_response(row)
 
     if pending_ws:
         await _push_pending_ws_alerts_safe(user_id, pending_ws)
@@ -458,37 +490,44 @@ async def delete_or_disable_safe_zone(
 
     now = datetime.now(timezone.utc)
     pending_ws: list[dict] = []
-    async with async_session() as session:
-        result = await session.execute(
-            select(SafeZoneRow).where(
-                SafeZoneRow.zone_id == zone_id,
-                SafeZoneRow.user_id == user_id,
-            )
-        )
-        row = result.scalar_one_or_none()
-
-        if row is None:
+    outcome: dict[str, str]
+    async with get_patient_op_lock(user_id):
+        if not await is_consented(user_id):
             raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail=f"Safe zone '{zone_id}' not found for patient '{user_id}'.",
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Consent not granted for this patient.",
             )
+        async with async_session() as session:
+            result = await session.execute(
+                select(SafeZoneRow).where(
+                    SafeZoneRow.zone_id == zone_id,
+                    SafeZoneRow.user_id == user_id,
+                )
+            )
+            row = result.scalar_one_or_none()
 
-        if permanent:
-            pending_ws = await _clear_zone_breach_state(
-                session, user_id, zone_id, now, delete_state=True
-            )
-            await session.delete(row)
-            await session.commit()
-            if pending_ws:
-                await _push_pending_ws_alerts_safe(user_id, pending_ws)
-            return {"status": "deleted", "zone_id": zone_id, "user_id": user_id}
-        else:
-            row.is_enabled = False
-            row.updated_at = now
-            pending_ws = await _clear_zone_breach_state(
-                session, user_id, zone_id, now, delete_state=False
-            )
-            await session.commit()
-            if pending_ws:
-                await _push_pending_ws_alerts_safe(user_id, pending_ws)
-            return {"status": "disabled", "zone_id": zone_id, "user_id": user_id}
+            if row is None:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail=f"Safe zone '{zone_id}' not found for patient '{user_id}'.",
+                )
+
+            if permanent:
+                pending_ws = await _clear_zone_breach_state(
+                    session, user_id, zone_id, now, delete_state=True
+                )
+                await session.delete(row)
+                await session.commit()
+                outcome = {"status": "deleted", "zone_id": zone_id, "user_id": user_id}
+            else:
+                row.is_enabled = False
+                row.updated_at = now
+                pending_ws = await _clear_zone_breach_state(
+                    session, user_id, zone_id, now, delete_state=False
+                )
+                await session.commit()
+                outcome = {"status": "disabled", "zone_id": zone_id, "user_id": user_id}
+
+    if pending_ws:
+        await _push_pending_ws_alerts_safe(user_id, pending_ws)
+    return outcome

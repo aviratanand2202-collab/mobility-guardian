@@ -111,3 +111,91 @@ def test_telemetry_with_wearable_and_latest_endpoint():
     assert len(hist_data) == 1
     assert hist_data[0]["heart_rate_bpm"] == 78
     assert hist_data[0]["wear_state"] == "ON_WRIST"
+
+
+def test_wearable_latest_enforces_consent_and_reports_stale_age(monkeypatch):
+    from datetime import timedelta
+    from app.db import CaregiverPatientLinkRow, UserRow
+    from app.services.auth_service import link_caregiver_patient, provision_user_account
+    from app.services.rate_limiter import reset_rate_limiters
+
+    monkeypatch.setenv("APP_ENV", "production")
+    monkeypatch.setenv("JWT_SECRET", "wearable_test_prod_jwt_secret_minimum_32_bytes_key")
+    monkeypatch.setenv("ALLOW_UNAUTHENTICATED_DEV", "false")
+    monkeypatch.setenv("CORS_ALLOWED_ORIGINS", "https://care.example.org")
+    monkeypatch.setenv("ENFORCE_HTTPS", "true")
+    reset_rate_limiters()
+
+    async def _clean_and_seed():
+        async with async_session() as session:
+            await session.execute(delete(CaregiverPatientLinkRow))
+            await session.execute(delete(UserRow))
+            await session.commit()
+        await provision_user_account(
+            user_id="cg_wear_1",
+            email="cgwear@example.org",
+            password="StrongPassword123!",
+            role="caregiver",
+        )
+        await provision_user_account(
+            user_id="pt_wear_1",
+            email="ptwear@example.org",
+            password="StrongPassword123!",
+            role="patient",
+        )
+        await link_caregiver_patient(
+            caregiver_id="cg_wear_1",
+            patient_id="pt_wear_1",
+            access_level="primary_guardian",
+            granted_by="cg_wear_1",
+        )
+        async with async_session() as session:
+            session.add(
+                WearableReadingRow(
+                    user_id="pt_wear_1",
+                    timestamp=datetime.now(timezone.utc) - timedelta(minutes=15),
+                    heart_rate_bpm=72,
+                    wear_state="ON_WRIST",
+                    sensor_status="BLE_WEARABLE_DEVICE",
+                )
+            )
+            await session.commit()
+
+    asyncio.run(_clean_and_seed())
+
+    client = TestClient(app, base_url="https://testserver")
+    login_res = client.post(
+        "/api/auth/login",
+        json={"email": "cgwear@example.org", "password": "StrongPassword123!"},
+    )
+    assert login_res.status_code == 200
+    headers = {"Authorization": f"Bearer {login_res.json()['access_token']}"}
+
+    # Before consent: /latest and /history MUST return 403 and withhold BPM
+    assert client.get("/api/wearable/pt_wear_1/latest", headers=headers).status_code == 403
+    assert client.get("/api/wearable/pt_wear_1/history", headers=headers).status_code == 403
+
+    # After consent: historical reading returns 200 with actual timestamp and is_stale=True
+    consent_res = client.post(
+        "/api/consent/record",
+        headers=headers,
+        json={
+            "user_id": "pt_wear_1",
+            "guardian_consent": {
+                "granted": True,
+                "granted_at": datetime.now(timezone.utc).isoformat(),
+                "guardian_id": "cg_wear_1",
+            },
+            "end_user_consent_applicable": False,
+            "data_retention_ack": True,
+        },
+    )
+    assert consent_res.status_code == 200
+    latest_res = client.get("/api/wearable/pt_wear_1/latest", headers=headers)
+    assert latest_res.status_code == 200
+    body = latest_res.json()
+    assert body["status"] == "SUCCESS"
+    assert body["reading"]["heart_rate_bpm"] == 72
+    assert body["reading"]["timestamp"] is not None
+    assert body["is_stale"] is True
+    assert body["age_seconds"] >= 800.0

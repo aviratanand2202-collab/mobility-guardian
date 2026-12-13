@@ -67,8 +67,10 @@ def _prod_fail_closed_env(monkeypatch):
     """Run all Batch 4N security tests in strict production fail-closed configuration."""
     monkeypatch.setenv("APP_ENV", "production")
     monkeypatch.setenv("JWT_SECRET", _TEST_PROD_JWT_SECRET)
+    monkeypatch.setenv("BACKUP_ENCRYPTION_KEY", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
     monkeypatch.setenv("CORS_ALLOWED_ORIGINS", "https://care.example.org")
     monkeypatch.setenv("WS_ALLOWED_ORIGINS", "https://care.example.org")
+    monkeypatch.setenv("TRUSTED_PROXY_IPS", "testclient")
     monkeypatch.setenv("ENFORCE_HTTPS", "true")
     monkeypatch.setenv("ALLOW_UNAUTHENTICATED_DEV", "false")
     monkeypatch.setenv("ENABLE_DEV_SIMULATION", "false")
@@ -675,11 +677,16 @@ def test_companion_workflow_and_ws_alerts_under_prod_auth(https_client: TestClie
     sid = sess.json()["session_id"]
     invite_tok = sess.json()["invite_token"]
 
-    # Guest companion flow works over HTTPS without human login using scoped invite token
-    assert https_client.get(f"/api/companion/invite/{invite_tok}").status_code == 200
+    # Guest companion flow works over HTTPS without human login using scoped invite token in header
     assert https_client.post(
-        f"/api/companion/invite/{invite_tok}/consent",
+        "/api/companion/invite/inspect",
+        json={},
+        headers={"X-Companion-Token": invite_tok},
+    ).status_code == 200
+    assert https_client.post(
+        "/api/companion/invite/consent",
         json={"granted": True, "companion_alias": "Neighbor Lee"},
+        headers={"X-Companion-Token": invite_tok},
     ).status_code == 200
     assert https_client.post(
         f"/api/companion/sessions/{sid}/location",
@@ -708,10 +715,10 @@ def test_companion_workflow_and_ws_alerts_under_prod_auth(https_client: TestClie
         assert alert_msg["user_id"] == "pat_c"
         assert alert_msg["status"] == "PENDING"
 
-    # Companion can stop sharing independently using scoped companion_token
+    # Companion can stop sharing independently using scoped companion_token header
     assert https_client.post(
         f"/api/companion/sessions/{sid}/stop-sharing",
-        params={"companion_token": invite_tok},
+        headers={"X-Companion-Token": invite_tok},
     ).status_code == 200
     assert https_client.post(
         f"/api/companion/sessions/{sid}/location",

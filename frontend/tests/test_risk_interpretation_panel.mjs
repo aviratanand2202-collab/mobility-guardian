@@ -518,3 +518,36 @@ test('10. Fix 3: Distinguishes LIVE, STREAM DISCONNECTED, and RUN COMPLETED corr
   })
   assert.equal(stateCompleted.sessionStatus, 'RUN COMPLETED')
 })
+
+test('11. Stage 4 trace, concordant rationale, map clearance, consent contrast & form wrap contracts', () => {
+  assert.match(
+    componentCode,
+    /NO PERSISTED ALERT[\s\S]*?0 Persisted Alerts/,
+    'Stage 4 trace must distinguish unpersisted urgency from actual persisted alerts'
+  )
+  assert.match(
+    componentCode,
+    /Concordant Elevated Risk Evaluation/,
+    'Rationale must handle evaluated elevated ML + elevated operational tier without falling back to Unavailable'
+  )
+  assert.match(
+    cssCode,
+    /body\.caregiver-serene-theme \.map-corner-badge[\s\S]*?left:\s*54px/,
+    'Corner map badge must clear Leaflet top-left zoom control'
+  )
+  assert.match(
+    cssCode,
+    /\.pill-consent-required[\s\S]*?--sh-caution-wash/,
+    'Consent required pill must use high-contrast warm caution background rather than dark green tertiary-container'
+  )
+  assert.match(
+    cssCode,
+    /\.consent-setup-btn[\s\S]*?color:\s*#78350f/,
+    'Consent setup button must define readable dark amber text on light wash'
+  )
+  assert.match(
+    cssCode,
+    /\.form-group[\s\S]*?flex-wrap:\s*wrap/,
+    'Technical header form-group must wrap on narrow mobile viewports'
+  )
+})

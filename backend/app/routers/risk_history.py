@@ -22,6 +22,10 @@ from app.services.auth_service import (
     authorize_patient_access,
     get_current_actor,
 )
+from app.services.movement_summary import (
+    DailyMovementSummary,
+    compute_daily_movement_summary,
+)
 
 router = APIRouter()
 
@@ -215,6 +219,38 @@ async def get_user_risk_history(
             )
         )
     return entries
+
+
+@router.get("/{user_id}/daily-summary", response_model=DailyMovementSummary)
+async def get_user_daily_movement_summary(
+    user_id: str,
+    date: Optional[str] = Query(
+        None,
+        description="Local calendar date (YYYY-MM-DD) in `tz`; defaults to current date in `tz`.",
+    ),
+    tz: str = Query(
+        "UTC",
+        description="Selected IANA timezone (e.g. 'America/New_York', 'Asia/Kolkata') or fixed offset ('+05:30') used to bound the local calendar day.",
+    ),
+    actor: AuthenticatedActor = Depends(get_current_actor),
+) -> DailyMovementSummary:
+    """
+    Read-only daily movement summary aggregating verified distance, frequently visited
+    saved places, inside/outside/unverified safe-zone durations, and unusual alert events.
+    """
+    user_id = _validate_path_id(user_id, "user_id")
+    await authorize_patient_access(actor, user_id, action="read_patient_data")
+    if not await is_consented(user_id):
+        raise HTTPException(status_code=403, detail="Consent not granted or revoked for this patient.")
+
+    try:
+        return await compute_daily_movement_summary(
+            user_id,
+            date_str=date,
+            tz_name=tz,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
 @router.get("/{user_id}/{history_id}/raw")

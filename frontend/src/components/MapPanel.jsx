@@ -1,6 +1,18 @@
 import React, { useState, useEffect, useRef, useMemo } from 'react'
 import { resolveLocationReliability } from './mlEvaluationStatus'
 import {
+  getSafeZoneCategoryMeta,
+  getSafeZoneRepresentativeCoord,
+} from './caregiver/safeZoneCategories'
+import {
+  getDraftPreviewCenter,
+  isValidCircleSafeZone,
+  isValidConfiguredFallbackZone,
+  isValidFiniteCoord,
+  resolveFirstTimePickerView,
+  shouldPauseLiveFollow,
+} from './caregiver/safeZoneMapUtils'
+import {
   MapContainer,
   TileLayer,
   Marker,
@@ -11,6 +23,7 @@ import {
   Circle,
   Polygon,
   useMap,
+  useMapEvents,
 } from 'react-leaflet'
 import L from 'leaflet'
 
@@ -215,6 +228,91 @@ function createCompanionMarkerIcon(isStale = false, relationship = 'trusted_comp
   })
 }
 
+// Compact category marker for Saved Places / Safe Zones
+function createSavedPlaceMarkerIcon(zone) {
+  const meta = getSafeZoneCategoryMeta(zone?.category)
+  const safeColor = escapeHtml(meta.color)
+  const safeIcon = escapeHtml(meta.icon)
+  const safeName = escapeHtml(zone?.name || meta.label)
+  const html = `
+    <div class="saved-place-map-pin" style="border-color: ${safeColor}; color: ${safeColor};">
+      <span class="saved-place-map-icon">${safeIcon}</span>
+      <span class="saved-place-map-label">${safeName}</span>
+    </div>
+  `
+  return L.divIcon({
+    className: 'custom-saved-place-marker',
+    html,
+    iconSize: [120, 26],
+    iconAnchor: [60, 13],
+  })
+}
+
+// Custom DivIcon for Live Care Group member (distinguished by role and separation status)
+function createLiveGroupMemberIcon(member) {
+  const role = member?.member_role || 'secondary_companion'
+  const isStale = member?.location_status === 'STALE'
+  const isSeparated = member?.cohesion_status === 'SEPARATED'
+  const color = isStale
+    ? '#94a3b8'
+    : isSeparated
+    ? '#d97706'
+    : role === 'patient'
+    ? '#dc2626'
+    : role === 'primary_caregiver'
+    ? '#2563eb'
+    : '#7c3aed'
+  const icon = role === 'patient' ? '🧭' : role === 'primary_caregiver' ? '🛡️' : '🤝'
+  const roleTag = isStale
+    ? 'STALE'
+    : role === 'patient'
+    ? 'PATIENT'
+    : role === 'primary_caregiver'
+    ? 'CAREGIVER'
+    : 'COMPANION'
+  const safeLabel = escapeHtml(member?.display_label || member?.member_id || 'Member')
+  const html = `
+    <div class="custom-live-marker-wrapper live-group-marker-wrapper">
+      <div class="custom-live-marker-halo" style="background-color: ${color}; color: ${color};"></div>
+      <div class="custom-live-marker-pin" style="background-color: ${color}; color: #ffffff; font-weight: 800; font-size: 13px;">
+        ${icon}
+      </div>
+      <div class="custom-live-marker-tip" style="border-top-color: ${color};"></div>
+      <div class="companion-pill-tag" style="background-color: ${color};">${roleTag} · ${safeLabel}</div>
+    </div>
+  `
+  return L.divIcon({
+    className: 'custom-companion-marker custom-live-group-marker',
+    html,
+    iconSize: [44, 54],
+    iconAnchor: [22, 52],
+    popupAnchor: [0, -44],
+  })
+}
+
+// Map click handler for Safe-Zone center/vertex picking
+function MapClickPickerController({ activeMode, onPick }) {
+  const map = useMap()
+  useEffect(() => {
+    const container = map?.getContainer?.()
+    if (!container) return
+    container.style.cursor = activeMode ? 'crosshair' : ''
+    return () => {
+      container.style.cursor = ''
+    }
+  }, [map, activeMode])
+
+  useMapEvents({
+    click(e) {
+      if (!activeMode || typeof onPick !== 'function' || !e?.latlng) return
+      const lat = Number(e.latlng.lat.toFixed(6))
+      const lng = Number(e.latlng.lng.toFixed(6))
+      onPick([lat, lng])
+    },
+  })
+  return null
+}
+
 // Controller component to smoothly fly/pan/fit map when viewTarget changes
 function MapViewController({ viewTarget }) {
   const map = useMap()
@@ -233,14 +331,14 @@ function MapViewController({ viewTarget }) {
   return null
 }
 
-// Controller component for following live position when not inspecting historical point
-function MapLiveFollowController({ activePosition, isInspecting }) {
+// Controller component for following live position when not inspecting historical point or editing safe zones
+function MapLiveFollowController({ lat, lng, isPaused }) {
   const map = useMap()
   useEffect(() => {
-    if (activePosition && activePosition[0] != null && activePosition[1] != null && !isInspecting) {
-      map.panTo(activePosition, { animate: true, duration: 0.5 })
+    if (!isPaused && isValidFiniteCoord(lat, lng)) {
+      map.panTo([lat, lng], { animate: true, duration: 0.5 })
     }
-  }, [map, activePosition, isInspecting])
+  }, [map, lat, lng, isPaused])
   return null
 }
 
@@ -278,11 +376,33 @@ export default function MapPanel({
   gpsAccuracy: gpsAccuracyProp = null,
   isSignalDegraded: isSignalDegradedProp = false,
   geofenceStatus: geofenceStatusProp = null,
+  zonePickerMode = null,
+  zoneDraft = null,
+  isEditingZone = false,
+  onMapPickLocation = null,
+  liveGroupSnapshot = null,
+  onExitLiveGroup = null,
 }) {
   const [selectedPointIndex, setSelectedPointIndex] = useState(null)
+  const [isFocusedOnZone, setIsFocusedOnZone] = useState(false)
   const [viewTarget, setViewTarget] = useState(null)
   const [now, setNow] = useState(Date.now())
   const timelineRef = useRef(null)
+  const wasInteractingWithZoneRef = useRef(false)
+
+  // Distinct Live Persistent Care Group mode (Batch A3 — never conflated with historical multi-patient view)
+  const isLiveGroupMode = Boolean(
+    liveGroupSnapshot && Array.isArray(liveGroupSnapshot.members)
+  )
+  const liveGroupCoords = useMemo(() => {
+    if (!isLiveGroupMode) return []
+    return liveGroupSnapshot.members
+      .filter((m) => typeof m.lat === 'number' && !isNaN(m.lat) && typeof m.lng === 'number' && !isNaN(m.lng))
+      .map((m) => [m.lat, m.lng])
+  }, [isLiveGroupMode, liveGroupSnapshot])
+  const liveGroupBounds = useMemo(() => {
+    return liveGroupCoords.length > 0 ? L.latLngBounds(liveGroupCoords) : null
+  }, [liveGroupCoords])
 
   // Real Multi-Patient Tracking view state (replaces fake Group Demo)
   const [isMultiPatientView, setIsMultiPatientView] = useState(false)
@@ -464,7 +584,7 @@ export default function MapPanel({
       ? locationHistory[locationHistory.length - 1]
       : null
 
-  // Identify valid enabled safe zones with usable coordinates
+  // Identify valid enabled safe zones with usable finite coordinates and positive radius
   const validSafeZones = useMemo(() => {
     if (!Array.isArray(patientSafeZones)) return []
     return patientSafeZones.filter((zone) => {
@@ -479,16 +599,31 @@ export default function MapPanel({
               v.length >= 2 &&
               typeof v[0] === 'number' &&
               !isNaN(v[0]) &&
+              Number.isFinite(v[0]) &&
+              v[0] >= -90 &&
+              v[0] <= 90 &&
               typeof v[1] === 'number' &&
-              !isNaN(v[1])
+              !isNaN(v[1]) &&
+              Number.isFinite(v[1]) &&
+              v[1] >= -180 &&
+              v[1] <= 180
           )
         )
       }
       return (
         typeof zone.center_lat === 'number' &&
         !isNaN(zone.center_lat) &&
+        Number.isFinite(zone.center_lat) &&
+        zone.center_lat >= -90 &&
+        zone.center_lat <= 90 &&
         typeof zone.center_lng === 'number' &&
-        !isNaN(zone.center_lng)
+        !isNaN(zone.center_lng) &&
+        Number.isFinite(zone.center_lng) &&
+        zone.center_lng >= -180 &&
+        zone.center_lng <= 180 &&
+        typeof zone.radius_m === 'number' &&
+        Number.isFinite(zone.radius_m) &&
+        zone.radius_m > 0
       )
     })
   }, [patientSafeZones])
@@ -564,9 +699,58 @@ export default function MapPanel({
     setMultiPatientIds((prev) => prev.filter((id) => id !== idToRemove))
   }
 
-  // When patient selection or locationHistory changes, automatically focus the real patient's trajectory
+  const activePosLat = activePosition ? activePosition[0] : null
+  const activePosLng = activePosition ? activePosition[1] : null
+  const draftPreviewCenter = useMemo(() => getDraftPreviewCenter(zoneDraft), [zoneDraft])
+  const liveFollowPaused = shouldPauseLiveFollow({
+    isInspecting: selectedPointIndex !== null,
+    zonePickerMode,
+    isEditingZone,
+    hasZoneDraft: Boolean(zoneDraft),
+    isFocusedOnZone,
+  })
+  const firstTimePickerView = useMemo(
+    () =>
+      resolveFirstTimePickerView({
+        activePosition,
+        safeZoneCenter,
+        zoneDraft,
+        zonePickerMode,
+        isMultiPatientView,
+        isLiveGroupMode,
+      }),
+    [activePosLat, activePosLng, safeZoneCenter?.[0], safeZoneCenter?.[1], zoneDraft, zonePickerMode, isMultiPatientView, isLiveGroupMode]
+  )
+
+  // Resume predictable live tracking when exiting saved-place edit or picker interactions
   useEffect(() => {
-    if (isMultiPatientView) return
+    const interacting = Boolean(zonePickerMode || isEditingZone || zoneDraft)
+    if (wasInteractingWithZoneRef.current && !interacting) {
+      setIsFocusedOnZone(false)
+      if (isValidFiniteCoord(activePosLat, activePosLng)) {
+        setViewTarget({ coords: [activePosLat, activePosLng], mode: 'pan', key: Date.now() })
+      }
+    }
+    wasInteractingWithZoneRef.current = interacting
+  }, [zonePickerMode, isEditingZone, zoneDraft, activePosLat, activePosLng])
+
+  useEffect(() => {
+    setIsFocusedOnZone(false)
+    setSelectedPointIndex(null)
+    setViewTarget(null)
+  }, [userId])
+
+  // Clear stale camera target whenever the patient has no usable telemetry or active safe zones
+  useEffect(() => {
+    if (!isMultiPatientView && !isLiveGroupMode && !hasUsableLocation && !safeZoneCenter && !isFocusedOnZone) {
+      setViewTarget(null)
+    }
+  }, [isMultiPatientView, isLiveGroupMode, hasUsableLocation, safeZoneCenter, isFocusedOnZone])
+
+  // When patient selection or locationHistory changes, automatically focus the real patient's trajectory
+  // (skipped while caregiver is inspecting points, picking coordinates, editing, or focused on a safe zone)
+  useEffect(() => {
+    if (isMultiPatientView || isLiveGroupMode || liveFollowPaused) return
     setSelectedPointIndex(null)
     if (locationHistory && locationHistory.length > 1) {
       const bounds = L.latLngBounds(locationHistory)
@@ -575,8 +759,10 @@ export default function MapPanel({
       setViewTarget({ coords: activePosition, mode: 'fly', key: Date.now() })
     } else if (safeZoneCenter) {
       setViewTarget({ coords: safeZoneCenter, mode: 'fly', key: Date.now() })
+    } else {
+      setViewTarget(null)
     }
-  }, [userId, activePosition?.[0], activePosition?.[1], isMultiPatientView, locationHistory.length, safeZoneCenter?.[0], safeZoneCenter?.[1]])
+  }, [userId, activePosLat, activePosLng, isMultiPatientView, isLiveGroupMode, liveFollowPaused, locationHistory.length, safeZoneCenter?.[0], safeZoneCenter?.[1]])
 
   // Refresh relative time every 5 seconds
   useEffect(() => {
@@ -654,6 +840,7 @@ export default function MapPanel({
       }
       return
     }
+    setIsFocusedOnZone(false)
     if (activePosition) {
       setSelectedPointIndex(null)
       setViewTarget({ coords: activePosition, mode: 'fly', key: Date.now() })
@@ -671,6 +858,7 @@ export default function MapPanel({
       }
       return
     }
+    setIsFocusedOnZone(false)
     if (locationHistory && locationHistory.length > 1) {
       setSelectedPointIndex(null)
       const bounds = L.latLngBounds(locationHistory)
@@ -687,6 +875,10 @@ export default function MapPanel({
       handleRecenter()
     } else if (actionTrigger.type === 'focusTrail') {
       handleFocusTrail()
+    } else if (actionTrigger.type === 'focusZone' && Array.isArray(actionTrigger.coords)) {
+      setSelectedPointIndex(null)
+      setIsFocusedOnZone(true)
+      setViewTarget({ coords: actionTrigger.coords, mode: 'fly', key: Date.now() })
     }
   }, [actionTrigger])
 
@@ -727,6 +919,149 @@ export default function MapPanel({
       ? trailMetadata[selectedPointIndex]
       : {}
 
+  const isShowingLiveGroup = isLiveGroupMode && !isMultiPatientView
+  const liveGroupMembers = isShowingLiveGroup ? (liveGroupSnapshot?.members || []) : []
+  const locatedLiveGroupMembers = liveGroupMembers.filter(
+    (m) => typeof m.lat === 'number' && !isNaN(m.lat) && typeof m.lng === 'number' && !isNaN(m.lng)
+  )
+  const liveGroupPrimaryPatient =
+    locatedLiveGroupMembers.find((m) => m.member_role === 'patient') ||
+    locatedLiveGroupMembers.find((m) => m.member_id === (userId || '').trim()) ||
+    null
+
+  const savedZoneRenderItems = useMemo(() => {
+    return validSafeZones.map((zone) => {
+      const catMeta = getSafeZoneCategoryMeta(zone.category)
+      const repCoord = getSafeZoneRepresentativeCoord(zone)
+      const pinIcon = createSavedPlaceMarkerIcon(zone)
+      const pathOptions = {
+        color: catMeta.color,
+        fillColor: catMeta.color,
+        fillOpacity: 0.12,
+        dashArray: '6, 8',
+        weight: 2.5,
+      }
+      return {
+        zone,
+        catMeta,
+        repCoord,
+        pinIcon,
+        pathOptions,
+        circleCenter:
+          zone.geometry_type !== 'polygon' && isValidCircleSafeZone(zone)
+            ? [zone.center_lat, zone.center_lng]
+            : null,
+      }
+    })
+  }, [validSafeZones])
+
+  const configuredFallbackZoneValid = useMemo(
+    () => isValidConfiguredFallbackZone(configuredSafeZone),
+    [configuredSafeZone]
+  )
+  const configuredFallbackPathOptions = useMemo(
+    () => ({
+      color: '#2563eb',
+      fillColor: '#3b82f6',
+      fillOpacity: 0.08,
+      dashArray: '6, 8',
+      weight: 2,
+    }),
+    []
+  )
+
+  const renderSavedZonesLayers = () => {
+    if (savedZoneRenderItems.length === 0) return null
+    return savedZoneRenderItems.map(({ zone, catMeta, repCoord, pinIcon, pathOptions, circleCenter }) => {
+      if (zone.geometry_type === 'polygon' && Array.isArray(zone.polygon_vertices) && zone.polygon_vertices.length >= 3) {
+        return (
+          <React.Fragment key={zone.zone_id || 'poly'}>
+            <Polygon positions={zone.polygon_vertices} pathOptions={pathOptions}>
+              <Tooltip direction="top" opacity={0.95}>
+                <div style={{ fontSize: '11px', fontWeight: 600 }}>
+                  {catMeta.icon} {zone.name || 'Safe Zone Boundary'} ({catMeta.label})
+                  <br />
+                  <span style={{ fontSize: '10px', color: '#64748b' }}>
+                    Polygonal Safe Zone ({zone.polygon_vertices.length} vertices)
+                  </span>
+                </div>
+              </Tooltip>
+            </Polygon>
+            {repCoord && (
+              <Marker position={repCoord} icon={pinIcon} interactive={false} />
+            )}
+          </React.Fragment>
+        )
+      }
+      if (circleCenter) {
+        return (
+          <React.Fragment key={zone.zone_id || 'circle'}>
+            <Circle center={circleCenter} radius={zone.radius_m} pathOptions={pathOptions}>
+              <Tooltip direction="top" opacity={0.95}>
+                <div style={{ fontSize: '11px', fontWeight: 600 }}>
+                  {catMeta.icon} {zone.name || 'Safe Zone Perimeter'} ({catMeta.label})
+                  <br />
+                  <span style={{ fontSize: '10px', color: '#64748b' }}>
+                    Radius: {zone.radius_m}m · Configured Safe Boundary
+                  </span>
+                </div>
+              </Tooltip>
+            </Circle>
+            {repCoord && (
+              <Marker position={repCoord} icon={pinIcon} interactive={false} />
+            )}
+          </React.Fragment>
+        )
+      }
+      return null
+    })
+  }
+
+  const renderDraftZoneLayers = () => (
+    <>
+      {zoneDraft && zoneDraft.geometry_type === 'circle' && isValidCircleSafeZone(zoneDraft) && (
+        <Circle
+          center={[zoneDraft.center_lat, zoneDraft.center_lng]}
+          radius={zoneDraft.radius_m}
+          pathOptions={{
+            color: '#d97706',
+            fillColor: '#f59e0b',
+            fillOpacity: 0.16,
+            dashArray: '4, 4',
+            weight: 2.5,
+          }}
+        />
+      )}
+      {zoneDraft && zoneDraft.geometry_type === 'polygon' && Array.isArray(zoneDraft.polygon_vertices) && (
+        <>
+          {zoneDraft.polygon_vertices.length >= 3 &&
+            zoneDraft.polygon_vertices.every((pt) => Array.isArray(pt) && isValidFiniteCoord(pt[0], pt[1])) && (
+              <Polygon
+                positions={zoneDraft.polygon_vertices}
+                pathOptions={{
+                  color: '#d97706',
+                  fillColor: '#f59e0b',
+                  fillOpacity: 0.16,
+                  dashArray: '4, 4',
+                  weight: 2.5,
+                }}
+              />
+            )}
+          {zoneDraft.polygon_vertices
+            .filter((pt) => Array.isArray(pt) && isValidFiniteCoord(pt[0], pt[1]))
+            .map((pt, idx) => (
+              <CircleMarker
+                key={`draft-pt-${idx}`}
+                center={pt}
+                radius={5}
+                pathOptions={{ color: '#b45309', fillColor: '#f59e0b', fillOpacity: 0.9, weight: 2 }}
+              />
+            ))}
+        </>
+      )}
+    </>
+  )
+
   return (
     <div className="panel map-panel-container">
       {/* Panel Header */}
@@ -735,6 +1070,8 @@ export default function MapPanel({
           <h2 className="panel-title">
             {isMultiPatientView
               ? 'Multi-Patient Tracking · Trajectory Comparison'
+              : isShowingLiveGroup
+              ? `Live Group Map · ${liveGroupSnapshot.name || 'Care Group'}`
               : isCaregiverMode
               ? isSafeZoneOnly
                 ? 'Spatial Tracking (Awaiting GPS)'
@@ -756,6 +1093,10 @@ export default function MapPanel({
           {isMultiPatientView ? (
             <span className="map-header-sector-badge" style={{ color: '#059669', borderColor: '#10b981' }}>
               Historical Trajectories · {allMultiPatientCoords.length} pts across {multiPatientIds.filter((id) => multiPatientData[id]?.hasData).length} users
+            </span>
+          ) : isShowingLiveGroup ? (
+            <span className="map-header-sector-badge" style={{ color: '#2563eb', borderColor: '#60a5fa' }}>
+              Live Group Cohesion: {liveGroupSnapshot.overall_cohesion_status || 'UNVERIFIED'} · {locatedLiveGroupMembers.length}/{liveGroupMembers.length} located
             </span>
           ) : isCaregiverMode ? (
             <span className="map-header-sector-badge">
@@ -796,7 +1137,18 @@ export default function MapPanel({
               <span className="mono" style={{ fontSize: '11px', color: '#6b7280' }}>
                 ({activePosition[0].toFixed(5)}, {activePosition[1].toFixed(5)})
               </span>
-            ) : isSafeZoneOnly ? (
+            ) : firstTimePickerView.active ? (
+          <div className="map-corner-badge map-corner-badge-safezone-only" role="status" aria-label="Safe-zone draft picker active without patient GPS">
+            <div className="map-corner-badge-item">
+              <span className="map-corner-dot dot-stale" style={{ backgroundColor: '#f59e0b' }}></span>
+              <span className="map-corner-text" style={{ fontWeight: 600 }}>
+                {firstTimePickerView.hasDraftCenter
+                  ? 'Draft safe-zone preview — no patient GPS on file.'
+                  : 'Click map to pick safe-zone coordinates — no patient GPS on file.'}
+              </span>
+            </div>
+          </div>
+        ) : isSafeZoneOnly ? (
               <span className="map-header-sector-badge" style={{ color: '#d97706', borderColor: '#f59e0b' }}>
                 Awaiting GPS — safe zones shown; patient location unknown.
               </span>
@@ -841,6 +1193,31 @@ export default function MapPanel({
               <span>🗺️</span>
               <span>Fit All Patients</span>
             </button>
+          ) : isShowingLiveGroup ? (
+            <>
+              <button
+                type="button"
+                className="map-header-btn map-header-fit-group-btn"
+                onClick={() => liveGroupBounds && setViewTarget({ bounds: liveGroupBounds, mode: 'fitBounds', key: Date.now() })}
+                disabled={!liveGroupBounds}
+                title="Fit map bounds to all located members in this group"
+                aria-label="Fit live group members"
+              >
+                <span>🗺️</span>
+                <span>Fit Group</span>
+              </button>
+              {typeof onExitLiveGroup === 'function' && (
+                <button
+                  type="button"
+                  className="map-header-btn"
+                  onClick={onExitLiveGroup}
+                  aria-label="Exit Live Group Map"
+                >
+                  <span>✕</span>
+                  <span>Exit Live Group</span>
+                </button>
+              )}
+            </>
           ) : isCaregiverMode ? (
             <>
               <button
@@ -883,6 +1260,8 @@ export default function MapPanel({
           <span className="badge-count tabular-nums">
             {isMultiPatientView
               ? `${multiPatientIds.length} patients (${allMultiPatientCoords.length} pts)`
+              : isShowingLiveGroup
+              ? `${locatedLiveGroupMembers.length}/${liveGroupMembers.length} live members`
               : isCaregiverMode
               ? isLive && activePosition
                 ? `${locationHistory.length} trail point${locationHistory.length === 1 ? '' : 's'}`
@@ -960,7 +1339,119 @@ export default function MapPanel({
 
       {/* Map Canvas Wrapper */}
       <div className="map-wrapper">
-        {isMultiPatientView && !hasComparisonSelection ? (
+        {isShowingLiveGroup ? (
+          liveGroupCoords.length === 0 && !safeZoneCenter ? (
+            <div className="map-empty-telemetry-container" role="status" aria-label="Awaiting live group member coordinates">
+              <div className="map-radar-graphic">
+                <div className="radar-circle radar-circle-outer"></div>
+                <div className="radar-circle radar-circle-mid"></div>
+                <div className="radar-circle radar-circle-inner"></div>
+                <div className="radar-scanner"></div>
+                <div className="radar-center-beacon">
+                  <span className="beacon-icon">👥</span>
+                </div>
+              </div>
+              <div className="map-empty-telemetry-content">
+                <span className="map-empty-pill">Live Group Map · {liveGroupSnapshot.name || 'Care Group'}</span>
+                <h3 className="map-empty-title">Awaiting live group member coordinates</h3>
+                <p className="map-empty-desc">
+                  No group members currently have live GPS or linked companion coordinates, and no safe zone is configured.
+                  Live group tracking only displays real current member locations — never historical trajectories.
+                </p>
+              </div>
+            </div>
+          ) : (
+            <MapContainer
+              center={liveGroupCoords[0] || safeZoneCenter}
+              zoom={16}
+              scrollWheelZoom={true}
+              style={{ height: '100%', width: '100%' }}
+            >
+              <TileLayer
+                attribution='&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
+                url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png"
+              />
+              <MapViewController viewTarget={viewTarget} />
+              <MapMultiPatientBoundsController
+                isMultiPatientView={isShowingLiveGroup}
+                bounds={liveGroupBounds}
+              />
+
+              {/* Saved Places / Safe Zones as geographic context */}
+              {renderSavedZonesLayers()}
+
+              {/* Cohesion lines between primary monitored patient and group members */}
+              {liveGroupPrimaryPatient && locatedLiveGroupMembers.map((member) => {
+                if (member.member_id === liveGroupPrimaryPatient.member_id) return null
+                const isSeparated = member.cohesion_status === 'SEPARATED'
+                const isTogether = member.cohesion_status === 'TOGETHER'
+                return (
+                  <Polyline
+                    key={`cohesion-${member.member_id}`}
+                    positions={[
+                      [liveGroupPrimaryPatient.lat, liveGroupPrimaryPatient.lng],
+                      [member.lat, member.lng],
+                    ]}
+                    pathOptions={{
+                      color: isSeparated ? '#f59e0b' : isTogether ? '#10b981' : '#94a3b8',
+                      weight: 2.5,
+                      dashArray: isSeparated ? '6, 6' : '4, 6',
+                      opacity: 0.85,
+                    }}
+                  />
+                )
+              })}
+
+              {/* Distinct live marker per located group member */}
+              {locatedLiveGroupMembers.map((member) => (
+                <Marker
+                  key={`live-grp-member-${member.member_id}`}
+                  position={[member.lat, member.lng]}
+                  icon={createLiveGroupMemberIcon(member)}
+                >
+                  <Tooltip direction="top" offset={[0, -44]} opacity={0.95}>
+                    <div style={{ fontWeight: 700, fontSize: '12px' }}>
+                      {member.display_label || member.member_id}
+                      <div style={{ fontSize: '10px', color: '#64748b' }}>
+                        Role: {member.member_role} · {member.cohesion_status || 'UNVERIFIED'}
+                        {member.distance_from_primary_m != null ? ` (${Math.round(member.distance_from_primary_m)}m)` : ''}
+                      </div>
+                    </div>
+                  </Tooltip>
+                  <Popup>
+                    <div style={{ fontSize: '12px', lineHeight: 1.5, minWidth: '200px' }}>
+                      <strong style={{ fontSize: '13px' }}>{member.display_label || member.member_id}</strong>
+                      <div style={{ fontSize: '11px', color: '#64748b' }}>
+                        Member ID: {member.member_id} · Role: {member.member_role}
+                      </div>
+                      <div style={{ marginTop: '4px' }}>
+                        <strong>Cohesion:</strong> {member.cohesion_status || 'UNVERIFIED'}
+                      </div>
+                      {member.distance_from_primary_m != null && (
+                        <div>
+                          <strong>Distance from Patient:</strong> {Math.round(member.distance_from_primary_m)}m (Threshold: 50m)
+                        </div>
+                      )}
+                      <div>
+                        <strong>Location Status:</strong>{' '}
+                        {member.location_status === 'STALE'
+                          ? '⚠️ Stale (>60s)'
+                          : member.location_status === 'LIVE'
+                          ? '🟢 Fresh Live Telemetry'
+                          : member.location_status || 'UNVERIFIED'}
+                      </div>
+                      {member.last_seen_at && (
+                        <div style={{ fontSize: '11px', color: '#64748b', marginTop: '2px' }}>
+                          Last Seen: {formatTimestamp(member.last_seen_at)}
+                        </div>
+                      )}
+                    </div>
+                  </Popup>
+                </Marker>
+              ))}
+            </MapContainer>
+          )
+        ) : isMultiPatientView && !hasComparisonSelection ? (
           <div className="map-empty-telemetry-container" role="status" aria-label="No comparison patient selected">
             <div className="map-radar-graphic">
               <div className="radar-circle radar-circle-outer"></div>
@@ -1006,6 +1497,25 @@ export default function MapPanel({
               </div>
             </div>
           </div>
+        ) : firstTimePickerView.active ? (
+          <MapContainer
+            key={firstTimePickerView.hasDraftCenter ? 'first-time-draft-picker' : 'first-time-world-picker'}
+            center={firstTimePickerView.center}
+            zoom={firstTimePickerView.zoom}
+            scrollWheelZoom={true}
+            style={{ height: '100%', width: '100%' }}
+          >
+            <TileLayer
+              attribution='&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
+              url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png"
+            />
+            <MapViewController viewTarget={viewTarget} />
+            <MapClickPickerController
+              activeMode={zonePickerMode}
+              onPick={onMapPickLocation}
+            />
+            {renderDraftZoneLayers()}
+          </MapContainer>
         ) : !isMultiPatientView && isCaregiverMode && !activePosition && !safeZoneCenter ? (
           <div className={`map-empty-telemetry-container ${
             riskTier === 'CRITICAL' && isCaregiverMode
@@ -1118,9 +1628,14 @@ export default function MapPanel({
             />
 
             <MapViewController viewTarget={viewTarget} />
+            <MapClickPickerController
+              activeMode={zonePickerMode}
+              onPick={onMapPickLocation}
+            />
             <MapLiveFollowController
-              activePosition={isMultiPatientView ? null : activePosition}
-              isInspecting={selectedPointIndex !== null}
+              lat={isMultiPatientView ? null : activePosLat}
+              lng={isMultiPatientView ? null : activePosLng}
+              isPaused={liveFollowPaused}
             />
             <MapMultiPatientBoundsController
               isMultiPatientView={isMultiPatientView}
@@ -1220,17 +1735,11 @@ export default function MapPanel({
             ) : (
               <>
                 {/* Configured Patient Safe Zone Boundary fallback (only when no DB safe zones are active) */}
-                {validSafeZones.length === 0 && configuredSafeZone && configuredSafeZone.configured && configuredSafeZone.center && (
+                {validSafeZones.length === 0 && configuredSafeZone && configuredSafeZone.configured && configuredSafeZone.center && configuredFallbackZoneValid && (
                   <Circle
                     center={configuredSafeZone.center}
-                    radius={configuredSafeZone.radius_m || 200}
-                    pathOptions={{
-                      color: '#2563eb',
-                      fillColor: '#3b82f6',
-                      fillOpacity: 0.08,
-                      dashArray: '6, 8',
-                      weight: 2,
-                    }}
+                    radius={configuredSafeZone.radius_m}
+                    pathOptions={configuredFallbackPathOptions}
                   >
                     <Tooltip direction="top" opacity={0.95}>
                       <div style={{ fontSize: '11px', fontWeight: 600 }}>
@@ -1245,61 +1754,10 @@ export default function MapPanel({
                 )}
 
                 {/* Patient Persistent Database Safe Zones (Circular & Polygonal from /api/safe-zones) */}
-                {patientSafeZones && patientSafeZones.length > 0 && patientSafeZones.map((zone) => {
-                  if (zone.is_enabled === false) return null
-                  if (zone.geometry_type === 'polygon' && zone.polygon_vertices && zone.polygon_vertices.length >= 3) {
-                    return (
-                      <Polygon
-                        key={zone.zone_id || 'poly'}
-                        positions={zone.polygon_vertices}
-                        pathOptions={{
-                          color: '#2563eb',
-                          fillColor: '#3b82f6',
-                          fillOpacity: 0.12,
-                          dashArray: '6, 8',
-                          weight: 2.5,
-                        }}
-                      >
-                        <Tooltip direction="top" opacity={0.95}>
-                          <div style={{ fontSize: '11px', fontWeight: 600 }}>
-                            🛡️ {zone.name || 'Safe Zone Boundary'}
-                            <br />
-                            <span style={{ fontSize: '10px', color: '#64748b' }}>
-                              Polygonal Safe Zone ({zone.polygon_vertices.length} vertices)
-                            </span>
-                          </div>
-                        </Tooltip>
-                      </Polygon>
-                    )
-                  }
-                  if (zone.center_lat != null && zone.center_lng != null) {
-                    return (
-                      <Circle
-                        key={zone.zone_id || 'circle'}
-                        center={[zone.center_lat, zone.center_lng]}
-                        radius={zone.radius_m || 200}
-                        pathOptions={{
-                          color: '#2563eb',
-                          fillColor: '#3b82f6',
-                          fillOpacity: 0.12,
-                          dashArray: '6, 8',
-                          weight: 2.5,
-                        }}
-                      >
-                        <Tooltip direction="top" opacity={0.95}>
-                          <div style={{ fontSize: '11px', fontWeight: 600 }}>
-                            🛡️ {zone.name || 'Safe Zone Perimeter'}
-                            <br />
-                            <span style={{ fontSize: '10px', color: '#64748b' }}>
-                              Radius: {zone.radius_m}m · Configured Safe Boundary
-                            </span>
-                          </div>
-                        </Tooltip>
-                      </Circle>
-                    )
-                  }
-                  return null
-                })}
+                {renderSavedZonesLayers()}
+
+                {/* Unsaved Draft Safe-Zone / Saved-Place Preview during Creation or Edit */}
+                {renderDraftZoneLayers()}
 
                 {/* Trail Polyline(s) - Segmented to prevent cross-continent straight lines */}
                 {trajectorySegments.map((segment, segIdx) => (
@@ -1522,6 +1980,30 @@ export default function MapPanel({
               </span>
             </div>
           </div>
+        ) : isShowingLiveGroup ? (
+          <div className="map-corner-badge" role="status" aria-label="Live Group Map status">
+            <div className="map-corner-badge-item">
+              <span className={`map-corner-dot ${liveGroupSnapshot.overall_cohesion_status === 'SEPARATED' ? 'dot-breach' : liveGroupSnapshot.overall_cohesion_status === 'TOGETHER' ? 'dot-live' : 'dot-stale'}`}></span>
+              <span className="map-corner-text" style={{ fontWeight: 700 }}>
+                Live Group Map: {liveGroupSnapshot.name} ({liveGroupSnapshot.overall_cohesion_status || 'UNVERIFIED'})
+              </span>
+              <span className="map-corner-divider">|</span>
+              <span className="map-corner-text">
+                {locatedLiveGroupMembers.length}/{liveGroupMembers.length} members located
+              </span>
+            </div>
+          </div>
+        ) : firstTimePickerView.active ? (
+          <div className="map-corner-badge map-corner-badge-safezone-only" role="status" aria-label="Safe-zone draft picker active without patient GPS">
+            <div className="map-corner-badge-item">
+              <span className="map-corner-dot dot-stale" style={{ backgroundColor: '#f59e0b' }}></span>
+              <span className="map-corner-text" style={{ fontWeight: 600 }}>
+                {firstTimePickerView.hasDraftCenter
+                  ? 'Draft safe-zone preview — no patient GPS on file.'
+                  : 'Click map to pick safe-zone coordinates — no patient GPS on file.'}
+              </span>
+            </div>
+          </div>
         ) : isSafeZoneOnly ? (
           <div className="map-corner-badge map-corner-badge-safezone-only" role="status" aria-label="Awaiting GPS — safe zones shown; patient location unknown.">
             <div className="map-corner-badge-item">
@@ -1627,6 +2109,24 @@ export default function MapPanel({
                 <span className="recenter-text">
                   <span className="recenter-text-full">Fit All Patients</span>
                   <span className="recenter-text-mobile">Fit All</span>
+                </span>
+              </button>
+            </div>
+          )
+        ) : isShowingLiveGroup ? (
+          liveGroupBounds && (
+            <div className="map-floating-controls">
+              <button
+                type="button"
+                className="map-floating-recenter-btn map-floating-focus-btn"
+                onClick={() => setViewTarget({ bounds: liveGroupBounds, mode: 'fitBounds', key: Date.now() })}
+                aria-label="Fit live group members"
+                title="Fit map bounds to all live group members"
+              >
+                <span className="recenter-icon">👥</span>
+                <span className="recenter-text">
+                  <span className="recenter-text-full">Fit Group</span>
+                  <span className="recenter-text-mobile">Fit</span>
                 </span>
               </button>
             </div>

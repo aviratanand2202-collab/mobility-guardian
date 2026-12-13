@@ -139,12 +139,15 @@ def _stream_columns(signal_state: str) -> tuple[str, str]:
 
 
 def _attach_live_metrics(risk_output: RiskScoreOutput, payload: TelemetryPayload) -> None:
-    """Attach optional wearable and sensor metrics to risk_output for downstream consumers."""
+    """Attach optional wearable, sensor, and indoor metadata to risk_output for downstream consumers."""
     wearable_m = getattr(payload, "wearable_metrics", None)
     if wearable_m is not None and hasattr(risk_output, "wearable_metrics"):
         risk_output.wearable_metrics = wearable_m
     if getattr(payload, "sensor_metrics", None) is not None and hasattr(risk_output, "sensor_metrics"):
         risk_output.sensor_metrics = payload.sensor_metrics
+    indoor_ctx = getattr(payload, "indoor_context", None)
+    if indoor_ctx is not None and hasattr(risk_output, "indoor_context"):
+        risk_output.indoor_context = indoor_ctx
 
 
 def _deserialize_risk_output(raw_json: str) -> RiskScoreOutput:

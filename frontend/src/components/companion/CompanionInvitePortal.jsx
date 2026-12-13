@@ -24,7 +24,14 @@ export default function CompanionInvitePortal({ inviteToken, onClose }) {
 
     const loadInvite = async () => {
       try {
-        const res = await fetch(`/api/companion/invite/${encodeURIComponent(inviteToken)}`)
+        const res = await fetch('/api/companion/invite/inspect', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Companion-Token': inviteToken,
+          },
+          body: JSON.stringify({}),
+        })
         if (!res.ok) {
           const data = await res.json().catch(() => ({}))
           throw new Error(data.detail || `Server returned ${res.status}`)
@@ -113,9 +120,12 @@ export default function CompanionInvitePortal({ inviteToken, onClose }) {
     setErrorMsg(null)
 
     try {
-      const res = await fetch(`/api/companion/invite/${encodeURIComponent(inviteToken)}/consent`, {
+      const res = await fetch('/api/companion/invite/consent', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Companion-Token': inviteToken,
+        },
         body: JSON.stringify({
           granted,
           companion_alias: alias || 'Trusted Companion',
@@ -154,8 +164,11 @@ export default function CompanionInvitePortal({ inviteToken, onClose }) {
       }
 
       await fetch(
-        `/api/companion/sessions/${encodeURIComponent(inviteData.session_id)}/stop-sharing?companion_token=${encodeURIComponent(inviteToken)}`,
-        { method: 'POST' }
+        `/api/companion/sessions/${encodeURIComponent(inviteData.session_id)}/stop-sharing`,
+        {
+          method: 'POST',
+          headers: { 'X-Companion-Token': inviteToken },
+        }
       )
       setSessionStatus('ENDED')
     } catch (err) {

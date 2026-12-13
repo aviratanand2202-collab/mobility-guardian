@@ -15,6 +15,7 @@ export default function TrustedCompanionPanel({
   canManageCompanion = true,
 }) {
   const [activeSession, setActiveSession] = useState(null)
+  const [createdInviteToken, setCreatedInviteToken] = useState(null)
   const [isLoading, setIsLoading] = useState(false)
   const [errorMsg, setErrorMsg] = useState(null)
   const [copiedLink, setCopiedLink] = useState(false)
@@ -29,12 +30,16 @@ export default function TrustedCompanionPanel({
     return () => clearInterval(timer)
   }, [])
 
+  const consentPending = patientConsent === null
+  const isConsented = patientConsent == null ? true : patientConsent.isConsented !== false
+
   // Poll active session for selected patient
   const fetchActiveSession = async () => {
     const trimmed = (userId || '').trim()
     companionUserRef.current = trimmed
-    if (!trimmed) {
+    if (!trimmed || consentPending || !isConsented) {
       setActiveSession(null)
+      setCreatedInviteToken(null)
       if (onCompanionStateChange) {
         onCompanionStateChange(null)
       }
@@ -53,6 +58,11 @@ export default function TrustedCompanionPanel({
         if (onCompanionStateChange) {
           onCompanionStateChange(data.active_session)
         }
+      } else if (res.status === 401 || res.status === 403 || res.status === 404) {
+        setActiveSession(null)
+        if (onCompanionStateChange) {
+          onCompanionStateChange(null)
+        }
       }
     } catch (err) {
       console.warn('Could not poll companion session:', err)
@@ -66,6 +76,7 @@ export default function TrustedCompanionPanel({
     if (prevCompanionUserRef.current !== trimmed) {
       prevCompanionUserRef.current = trimmed
       setActiveSession(null)
+      setCreatedInviteToken(null)
       if (onCompanionStateChange) {
         onCompanionStateChange(null)
       }
@@ -73,7 +84,7 @@ export default function TrustedCompanionPanel({
     fetchActiveSession()
     const pollTimer = setInterval(fetchActiveSession, 3000)
     return () => clearInterval(pollTimer)
-  }, [userId])
+  }, [userId, consentPending, isConsented])
 
   // Create temporary session
   const handleCreateSession = async () => {
@@ -97,6 +108,10 @@ export default function TrustedCompanionPanel({
         throw new Error(errData.detail || `Server returned ${res.status}`)
       }
 
+      const created = await res.json().catch(() => null)
+      if (created?.invite_token) {
+        setCreatedInviteToken(created.invite_token)
+      }
       await fetchActiveSession()
     } catch (err) {
       console.error('Failed to create companion session:', err)
@@ -120,6 +135,7 @@ export default function TrustedCompanionPanel({
         throw new Error(`Server returned ${res.status}`)
       }
       setActiveSession(null)
+      setCreatedInviteToken(null)
       if (onCompanionStateChange) {
         onCompanionStateChange(null)
       }
@@ -131,8 +147,8 @@ export default function TrustedCompanionPanel({
     }
   }
 
-  // Build full invite URL
-  const inviteToken = activeSession?.invite_token
+  // Build full invite URL (from one-time creation response)
+  const inviteToken = activeSession?.invite_token || createdInviteToken
   const inviteUrl = inviteToken
     ? `${window.location.origin}/?companion_invite=${encodeURIComponent(inviteToken)}`
     : ''
@@ -207,10 +223,13 @@ export default function TrustedCompanionPanel({
     setTestSimulating(true)
     try {
       // First ensure consent is recorded if still pending
-      if (!activeSession.consent_granted) {
-        await fetch(`/api/companion/invite/${inviteToken}/consent`, {
+      if (!activeSession.consent_granted && inviteToken) {
+        await fetch('/api/companion/invite/consent', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Companion-Token': inviteToken,
+          },
           body: JSON.stringify({ granted: true, companion_alias: 'Trusted Companion' }),
         })
       }

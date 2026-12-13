@@ -21,7 +21,7 @@ from typing import Optional, Dict, Any
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from uuid import uuid4
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, Body, Depends, Header, HTTPException, Query, Request
 from sqlalchemy import select, desc, update
 
 from app.config import is_dev_simulation_enabled
@@ -50,6 +50,7 @@ from app.services.auth_service import (
     authorize_patient_access,
     enforce_https_request,
     get_current_actor,
+    hash_opaque_token,
 )
 from app.services.telemetry_monitor import get_patient_op_lock
 from app.websocket.risk_stream import push_alert_update
@@ -60,6 +61,68 @@ def _validate_path_id(value: str, field_name: str = "id") -> str:
         return validate_safe_identifier(value, field_name)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc))
+
+
+class CompanionTokenPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    invite_token: Optional[str] = None
+    companion_token: Optional[str] = None
+
+
+class CompanionConsentPayload(CompanionConsentRequest):
+    invite_token: Optional[str] = None
+
+
+def _reject_token_query_params(request: Request) -> None:
+    """Reject companion/invite secrets transmitted via URL query parameters."""
+    for key in ("companion_token", "invite_token", "token"):
+        if key in request.query_params:
+            raise HTTPException(
+                status_code=400,
+                detail="Companion tokens must not be passed in URL query parameters; use request headers or body.",
+            )
+
+
+def _extract_companion_secret(
+    request: Request,
+    x_companion_token: Optional[str],
+    body_token: Optional[str],
+) -> str:
+    _reject_token_query_params(request)
+    raw = (x_companion_token or body_token or "").strip()
+    if not raw:
+        raise HTTPException(status_code=401, detail="Companion token required.")
+    return raw
+
+
+def _verify_companion_token(row: CompanionSessionRow, candidate: str) -> bool:
+    """Verify candidate token against stored SHA-256 hash using constant-time comparison."""
+    cand_hash = hash_opaque_token(candidate.strip())
+    stored_hash = getattr(row, "invite_token_hash", None)
+    if stored_hash:
+        return secrets.compare_digest(stored_hash, cand_hash)
+    if row.invite_token and not row.invite_token.startswith("hashed:"):
+        return secrets.compare_digest(hash_opaque_token(row.invite_token), cand_hash)
+    return False
+
+
+async def _find_session_by_invite_token(session, raw_token: str) -> Optional[CompanionSessionRow]:
+    """Lookup CompanionSessionRow by SHA-256 hash (with legacy fallback for unmigrated test fixtures)."""
+    tok_hash = hash_opaque_token(raw_token.strip())
+    row = (
+        await session.execute(
+            select(CompanionSessionRow).where(CompanionSessionRow.invite_token_hash == tok_hash)
+        )
+    ).scalar_one_or_none()
+    if row is not None:
+        return row
+    legacy = (
+        await session.execute(
+            select(CompanionSessionRow).where(CompanionSessionRow.invite_token == raw_token.strip())
+        )
+    ).scalar_one_or_none()
+    return legacy
 
 
 _FORBIDDEN_GPS_QUERY_PARAMS = frozenset({"patient_lat", "patient_lng", "lat", "lng"})
@@ -165,11 +228,13 @@ async def create_companion_session(
                         else comp_hist.timestamp.replace(tzinfo=timezone.utc)
                     )
 
+        invite_token_hash = hash_opaque_token(invite_token)
         row = CompanionSessionRow(
             session_id=session_id,
             patient_id=payload.patient_id,
             caregiver_id=effective_caregiver_id,
-            invite_token=invite_token,
+            invite_token=f"hashed:{session_id}",
+            invite_token_hash=invite_token_hash,
             status=CompanionSessionStatus.ACTIVE.value if is_direct_family_link else CompanionSessionStatus.PENDING_INVITE.value,
             created_at=now,
             expires_at=expires_at,
@@ -192,7 +257,7 @@ async def create_companion_session(
         companion_user_id=row.companion_user_id,
         relationship=row.relationship,
         status=CompanionSessionStatus(row.status),
-        invite_token=row.invite_token,
+        invite_token=invite_token,
         created_at=row.created_at,
         expires_at=row.expires_at,
         consent_granted=row.consent_granted,
@@ -205,19 +270,25 @@ async def create_companion_session(
     )
 
 
-@router.get("/invite/{invite_token}")
-async def get_invite_details(invite_token: str, request: Request):
+@router.post("/invite/inspect")
+async def get_invite_details(
+    request: Request,
+    payload: Optional[CompanionTokenPayload] = Body(default=None),
+    x_companion_token: Optional[str] = Header(default=None, alias="X-Companion-Token"),
+):
     """
     Companion views invitation details before granting explicit consent.
-    Ensures token is valid and not expired.
+    Token is supplied via `X-Companion-Token` header or JSON body (never URL path/query).
     """
     enforce_https_request(request)
+    raw_token = _extract_companion_secret(
+        request,
+        x_companion_token,
+        (payload.invite_token or payload.companion_token) if payload else None,
+    )
     now = datetime.now(timezone.utc)
     async with async_session() as session:
-        result = await session.execute(
-            select(CompanionSessionRow).where(CompanionSessionRow.invite_token == invite_token)
-        )
-        row = result.scalar_one_or_none()
+        row = await _find_session_by_invite_token(session, raw_token)
 
         if row is None:
             raise HTTPException(status_code=404, detail="Invitation link is invalid or does not exist.")
@@ -264,22 +335,21 @@ async def get_invite_details(invite_token: str, request: Request):
         }
 
 
-@router.post("/invite/{invite_token}/consent")
+@router.post("/invite/consent")
 async def record_companion_consent(
-    invite_token: str,
-    payload: CompanionConsentRequest,
+    payload: CompanionConsentPayload,
     request: Request,
+    x_companion_token: Optional[str] = Header(default=None, alias="X-Companion-Token"),
 ):
     """
     Companion explicitly grants or declines consent to share their location.
+    Enforces single-use invitation consumption (prevents replay after activation).
     """
     enforce_https_request(request)
+    raw_token = _extract_companion_secret(request, x_companion_token, payload.invite_token)
     now = datetime.now(timezone.utc)
     async with async_session() as session:
-        result = await session.execute(
-            select(CompanionSessionRow).where(CompanionSessionRow.invite_token == invite_token)
-        )
-        row = result.scalar_one_or_none()
+        row = await _find_session_by_invite_token(session, raw_token)
 
         if row is None:
             raise HTTPException(status_code=404, detail="Invitation link is invalid.")
@@ -295,6 +365,9 @@ async def record_companion_consent(
 
         if row.status in (CompanionSessionStatus.ENDED.value, CompanionSessionStatus.REVOKED.value):
             raise HTTPException(status_code=400, detail="This companion session has already concluded.")
+
+        if row.status != CompanionSessionStatus.PENDING_INVITE.value:
+            raise HTTPException(status_code=409, detail="This invitation has already been consumed.")
 
         if not await is_consented(row.patient_id):
             raise HTTPException(
@@ -319,7 +392,7 @@ async def record_companion_consent(
         return {
             "status": "ACTIVE",
             "session_id": row.session_id,
-            "companion_token": row.invite_token,
+            "companion_token": raw_token,
             "companion_alias": row.companion_alias,
             "message": "Consent recorded. You are now sharing temporary location for this session.",
         }
@@ -336,6 +409,7 @@ async def update_companion_location(
     Enforces authorization, consent, and session active status.
     """
     enforce_https_request(request)
+    _reject_token_query_params(request)
     session_id = _validate_path_id(session_id, "session_id")
     now = datetime.now(timezone.utc)
     async with async_session() as session:
@@ -347,8 +421,8 @@ async def update_companion_location(
         if row is None:
             raise HTTPException(status_code=404, detail="Session not found.")
 
-        # Enforce constant-time token match
-        if not secrets.compare_digest(row.invite_token, payload.companion_token):
+        # Enforce constant-time hash comparison
+        if not _verify_companion_token(row, payload.companion_token):
             raise HTTPException(status_code=401, detail="Unauthorized companion token.")
 
         if not await is_consented(row.patient_id):
@@ -639,20 +713,16 @@ async def get_active_companion_session(
                 "companion_user_id": row.companion_user_id if row.relationship == "family" else None,
                 "relationship": row.relationship,
                 "status": row.status,
-                "invite_token": (
-                    row.invite_token
-                    if row.status == CompanionSessionStatus.PENDING_INVITE.value
-                    else None
-                ),
-                "created_at": row.created_at.isoformat(),
+                "invite_token": None,
+                "created_at": (row.created_at.replace(tzinfo=timezone.utc) if row.created_at.tzinfo is None else row.created_at.astimezone(timezone.utc)).isoformat(),
                 "expires_at": expires_at.isoformat(),
                 "consent_granted": row.consent_granted,
-                "consent_granted_at": row.consent_granted_at.isoformat() if row.consent_granted_at else None,
+                "consent_granted_at": (row.consent_granted_at.replace(tzinfo=timezone.utc) if row.consent_granted_at.tzinfo is None else row.consent_granted_at.astimezone(timezone.utc)).isoformat() if row.consent_granted_at else None,
                 "companion_alias": row.companion_alias,
                 "last_companion_lat": row.last_companion_lat,
                 "last_companion_lng": row.last_companion_lng,
                 "last_companion_accuracy_m": row.last_companion_accuracy_m,
-                "last_companion_timestamp": row.last_companion_timestamp.isoformat() if row.last_companion_timestamp else None,
+                "last_companion_timestamp": (row.last_companion_timestamp.replace(tzinfo=timezone.utc) if row.last_companion_timestamp.tzinfo is None else row.last_companion_timestamp.astimezone(timezone.utc)).isoformat() if row.last_companion_timestamp else None,
                 "accompaniment_status": accompaniment_status.value,
                 "display_status": "Together" if accompaniment_status == AccompanimentStatus.WITH_COMPANION else ("Location Unavailable" if accompaniment_status == AccompanimentStatus.ACCOMPANIMENT_UNVERIFIED else accompaniment_status.value),
                 "separation_distance_m": separation_distance_m,
@@ -755,12 +825,19 @@ async def end_companion_session(
 async def companion_stop_sharing(
     session_id: str,
     request: Request,
-    companion_token: str = Query(...),
+    payload: Optional[CompanionTokenPayload] = Body(default=None),
+    x_companion_token: Optional[str] = Header(default=None, alias="X-Companion-Token"),
 ):
     """
     Companion exercises their right to stop sharing location and leave the session at any time.
+    Token must be supplied via `X-Companion-Token` header or JSON body (never URL query params).
     """
     enforce_https_request(request)
+    companion_token = _extract_companion_secret(
+        request,
+        x_companion_token,
+        (payload.companion_token or payload.invite_token) if payload else None,
+    )
     session_id = _validate_path_id(session_id, "session_id")
     async with async_session() as session:
         result = await session.execute(
@@ -771,7 +848,7 @@ async def companion_stop_sharing(
         if row is None:
             raise HTTPException(status_code=404, detail="Session not found.")
 
-        if not secrets.compare_digest(row.invite_token, companion_token):
+        if not _verify_companion_token(row, companion_token):
             raise HTTPException(status_code=401, detail="Unauthorized token.")
 
         patient_id = row.patient_id
@@ -786,7 +863,7 @@ async def companion_stop_sharing(
             ).scalar_one_or_none()
             if row is None:
                 raise HTTPException(status_code=404, detail="Session not found.")
-            if not secrets.compare_digest(row.invite_token, companion_token):
+            if not _verify_companion_token(row, companion_token):
                 raise HTTPException(status_code=401, detail="Unauthorized token.")
             now = datetime.now(timezone.utc)
             row.status = CompanionSessionStatus.REVOKED.value
@@ -906,11 +983,13 @@ async def simulate_companion_walking_step(
         if comp_session is None:
             # Create a development companion session
             session_id = uuid4().hex
+            sim_raw = f"sim_tok_{secrets.token_urlsafe(12)}"
             comp_session = CompanionSessionRow(
                 session_id=session_id,
                 patient_id=patient_id,
                 caregiver_id="caregiver_primary",
-                invite_token=f"sim_tok_{uuid4().hex[:8]}",
+                invite_token=f"hashed:{session_id}",
+                invite_token_hash=hash_opaque_token(sim_raw),
                 status=CompanionSessionStatus.ACTIVE.value,
                 created_at=now,
                 expires_at=now + timedelta(hours=24),
