@@ -10,7 +10,7 @@ from datetime import datetime, timezone, timedelta
 import os
 from pathlib import Path
 
-from sqlalchemy import Boolean, Column, DateTime, Float, Index, Integer, String, Text, event, select, text
+from sqlalchemy import Boolean, Column, DateTime, Float, ForeignKey, Index, Integer, String, Text, event, select, text
 from sqlalchemy.ext.asyncio import (
     AsyncSession,
     async_sessionmaker,
@@ -71,6 +71,7 @@ class ConsentRecordRow(Base):
     last_degraded_output_json = Column(Text, nullable=True)
     gps_degraded_since = Column(DateTime(timezone=True), nullable=True)
     last_telemetry_received_at = Column(DateTime(timezone=True), nullable=True)
+    care_consent_revoked = Column(Boolean, nullable=False, default=False)
     updated_by = Column(String, nullable=True)
 
 
@@ -122,6 +123,15 @@ class AlertRecordRow(Base):
     acknowledged_by = Column(String, nullable=True)
     escalated_at = Column(DateTime(timezone=True), nullable=True)
     escalated_by = Column(String, nullable=True)
+    event_category = Column(String, nullable=True, index=True)
+    urgency_level = Column(String, nullable=True)
+    source_type = Column(String, nullable=True)
+    title = Column(String, nullable=True)
+    evidence_summary = Column(Text, nullable=True)
+    assigned_responder_id = Column(String, nullable=True)
+    resolved_at = Column(DateTime(timezone=True), nullable=True)
+    resolved_by = Column(String, nullable=True)
+    resolution_notes = Column(Text, nullable=True)
 
 
 # ---------- Risk score history table ----------
@@ -170,6 +180,7 @@ class CompanionSessionRow(Base):
     patient_id = Column(String, nullable=False, index=True)
     caregiver_id = Column(String, nullable=False, default="caregiver_primary")
     invite_token = Column(String, nullable=False, unique=True, index=True)
+    invite_token_hash = Column(String, nullable=True, unique=True, index=True)
     status = Column(String, nullable=False, default="PENDING_INVITE")
     created_at = Column(DateTime(timezone=True), nullable=False)
     expires_at = Column(DateTime(timezone=True), nullable=False)
@@ -249,6 +260,7 @@ class SafeZoneRow(Base):
     user_id = Column(String, nullable=False, index=True)
     name = Column(String, nullable=False)
     description = Column(String, nullable=True)
+    category = Column(String, nullable=False, default="custom")
     geometry_type = Column(String, nullable=False, default="circle")
     center_lat = Column(Float, nullable=True)
     center_lng = Column(Float, nullable=True)
@@ -400,6 +412,8 @@ class CaregiverPatientLinkRow(Base):
     patient_id = Column(String, nullable=False, index=True)
     access_level = Column(String, nullable=False, default="primary_guardian")  # primary_guardian | secondary_caregiver
     status = Column(String, nullable=False, default="ACTIVE")  # ACTIVE | REVOKED
+    relationship = Column(String, nullable=True, default="family_member")
+    member_display_name = Column(String, nullable=True)
     granted_by = Column(String, nullable=True)
     created_at = Column(DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc))
     revoked_at = Column(DateTime(timezone=True), nullable=True)
@@ -407,6 +421,28 @@ class CaregiverPatientLinkRow(Base):
     __table_args__ = (
         Index("ix_caregiver_patient_unique", "caregiver_id", "patient_id", unique=True),
     )
+
+
+class FamilyInvitationRow(Base):
+    """Persisted multi-person family/caregiver onboarding invitation with hashed single-use token."""
+    __tablename__ = "family_invitations"
+
+    invitation_id = Column(String, primary_key=True)
+    inviter_user_id = Column(String, nullable=False, index=True)
+    inviter_role = Column(String, nullable=False)  # caregiver | patient | legacy_dev
+    invitee_email = Column(String, nullable=True, index=True)
+    target_patient_id = Column(String, nullable=False, index=True)
+    target_caregiver_id = Column(String, nullable=True, index=True)
+    relationship = Column(String, nullable=False, default="family_member")
+    member_display_name = Column(String, nullable=True)
+    requested_access_level = Column(String, nullable=False, default="secondary_caregiver")
+    invite_token_hash = Column(String, nullable=False, unique=True, index=True)
+    status = Column(String, nullable=False, default="PENDING", index=True)  # PENDING | ACCEPTED | DECLINED | REVOKED | EXPIRED
+    consent_granted_on_accept = Column(Boolean, nullable=False, default=False)
+    created_at = Column(DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc))
+    expires_at = Column(DateTime(timezone=True), nullable=False)
+    responded_at = Column(DateTime(timezone=True), nullable=True)
+    revoked_at = Column(DateTime(timezone=True), nullable=True)
 
 
 class PatientDeviceRow(Base):
@@ -451,6 +487,265 @@ class WsTicketRow(Base):
     created_at = Column(DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc))
 
 
+# ---------- Multi-Member Care Groups tables (Batch A3) ----------
+
+class CareGroupRow(Base):
+    """Persistent named care group (Family, School Trip, Care Group) scoped to a primary patient."""
+    __tablename__ = "care_groups"
+
+    group_id = Column(String, primary_key=True)
+    name = Column(String, nullable=False)
+    group_type = Column(String, nullable=False, default="family")  # family | school_trip | care_group
+    primary_patient_id = Column(String, nullable=False, index=True)
+    created_by = Column(String, nullable=False)
+    is_active = Column(Boolean, nullable=False, default=True)
+    created_at = Column(DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc))
+    updated_at = Column(DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc))
+
+
+class CareGroupMemberRow(Base):
+    """Group membership linking patients, primary caregivers, and secondary/companion members."""
+    __tablename__ = "care_group_members"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    group_id = Column(String, ForeignKey("care_groups.group_id", ondelete="CASCADE"), nullable=False, index=True)
+    member_id = Column(String, nullable=False, index=True)
+    display_label = Column(String, nullable=False)
+    member_role = Column(String, nullable=False)  # patient | primary_caregiver | secondary_companion
+    companion_session_id = Column(String, nullable=True, index=True)
+    added_by = Column(String, nullable=True)
+    created_at = Column(DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc))
+
+    __table_args__ = (
+        Index("ix_care_group_member_unique", "group_id", "member_id", unique=True),
+    )
+
+
+# ---------- Phase 1: Patient Care Profile, Clinical Records & Audit ----------
+
+class PatientCareProfileRow(Base):
+    """Patient-centred medical context, baseline, triggers, calming strategies, and emergency contacts."""
+    __tablename__ = "patient_care_profiles"
+
+    patient_id = Column(String, primary_key=True)
+    emergency_contacts_json = Column(Text, nullable=False, default="[]")
+    allergies_json = Column(Text, nullable=False, default="[]")
+    comorbidities_json = Column(Text, nullable=False, default="[]")
+    communication_needs = Column(Text, nullable=True)
+    preferred_language = Column(String, nullable=True)
+    baseline_cognition_notes = Column(Text, nullable=True)
+    baseline_mobility_notes = Column(Text, nullable=True)
+    mobility_aids = Column(String, nullable=True)
+    supervision_requirement = Column(String, nullable=True)
+    known_triggers_json = Column(Text, nullable=False, default="[]")
+    calming_strategies_json = Column(Text, nullable=False, default="[]")
+    safety_instructions = Column(Text, nullable=True)
+    updated_by = Column(String, nullable=True)
+    updated_at = Column(DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc))
+
+
+class PatientClinicalRecordRow(Base):
+    """Append-only clinical diagnoses, dementia stage, and medical instructions with provenance."""
+    __tablename__ = "patient_clinical_records"
+
+    record_id = Column(String, primary_key=True)
+    patient_id = Column(String, nullable=False, index=True)
+    record_type = Column(String, nullable=False, index=True)  # DIAGNOSIS | DEMENTIA_STAGE | MEDICAL_INSTRUCTION | CLINICAL_NOTE
+    title = Column(String, nullable=False)
+    clinical_stage = Column(String, nullable=True)
+    certainty_status = Column(String, nullable=False)  # CLINICIAN_CONFIRMED | SUSPECTED | CAREGIVER_REPORTED | TRANSCRIBED_FROM_CLINICIAN_DOCUMENT
+    details = Column(Text, nullable=True)
+    source_label = Column(String, nullable=True)
+    effective_from = Column(DateTime(timezone=True), nullable=False)
+    superseded_at = Column(DateTime(timezone=True), nullable=True)
+    superseded_by_record_id = Column(String, nullable=True)
+    author_id = Column(String, nullable=False)
+    author_role = Column(String, nullable=False)
+    created_at = Column(DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc))
+
+    __table_args__ = (
+        Index("ix_clinical_records_patient_created", "patient_id", "created_at"),
+    )
+
+
+class AuditEventRow(Base):
+    """Minimal non-PII compliance audit log using keyed HMAC patient reference."""
+    __tablename__ = "audit_events"
+
+    event_id = Column(String, primary_key=True)
+    patient_ref_hmac = Column(String, nullable=False, index=True)
+    actor_id = Column(String, nullable=False)
+    actor_role = Column(String, nullable=False)
+    action = Column(String, nullable=False, index=True)
+    entity_type = Column(String, nullable=False)
+    entity_id = Column(String, nullable=True)
+    outcome = Column(String, nullable=False, default="SUCCESS")
+    occurred_at = Column(DateTime(timezone=True), nullable=False, index=True, default=lambda: datetime.now(timezone.utc))
+
+
+# ---------- Phase 2: Care Plans, Discharge, Medications, Tasks & Clinician Access ----------
+
+class CarePlanRow(Base):
+    """Patient-specific care plan with supervision, precautions, and caregiver acknowledgement."""
+    __tablename__ = "care_plans"
+
+    plan_id = Column(String, primary_key=True)
+    patient_id = Column(String, nullable=False, index=True)
+    status = Column(String, nullable=False, default="ACTIVE")  # DRAFT | ACTIVE | SUPERSEDED
+    supervision_requirement = Column(Text, nullable=True)
+    safety_precautions = Column(Text, nullable=True)
+    care_instructions = Column(Text, nullable=True)
+    mobility_requirements = Column(Text, nullable=True)
+    communication_guidance = Column(Text, nullable=True)
+    effective_from = Column(DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc))
+    acknowledged_by = Column(String, nullable=True)
+    acknowledged_at = Column(DateTime(timezone=True), nullable=True)
+    created_by = Column(String, nullable=False)
+    created_at = Column(DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc))
+
+
+class DischargePlanRow(Base):
+    """Medical-to-home discharge plan with patient-specific configurable readiness checklist."""
+    __tablename__ = "discharge_plans"
+
+    discharge_id = Column(String, primary_key=True)
+    patient_id = Column(String, nullable=False, index=True)
+    care_plan_id = Column(String, nullable=True)
+    discharge_date = Column(DateTime(timezone=True), nullable=True)
+    destination = Column(String, nullable=True)
+    discharge_summary = Column(Text, nullable=True)
+    home_care_instructions = Column(Text, nullable=True)
+    equipment_required_json = Column(Text, nullable=False, default="[]")
+    follow_up_appointments_json = Column(Text, nullable=False, default="[]")
+    readiness_items_json = Column(Text, nullable=False, default="[]")
+    acknowledged_by = Column(String, nullable=True)
+    acknowledged_at = Column(DateTime(timezone=True), nullable=True)
+    created_by = Column(String, nullable=False)
+    created_at = Column(DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc))
+    updated_at = Column(DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc))
+
+
+class MedicationRow(Base):
+    """Prescribed medication with reconciliation status and source traceability."""
+    __tablename__ = "medications"
+
+    med_id = Column(String, primary_key=True)
+    patient_id = Column(String, nullable=False, index=True)
+    name = Column(String, nullable=False)
+    prescribed_dose = Column(String, nullable=False)
+    route = Column(String, nullable=False)
+    frequency_text = Column(String, nullable=False)
+    start_date = Column(DateTime(timezone=True), nullable=True)
+    end_date = Column(DateTime(timezone=True), nullable=True)
+    reconciliation_status = Column(String, nullable=False, default="CONTINUED")  # CONTINUED | NEW | CHANGED | HELD | DISCONTINUED
+    instructions = Column(Text, nullable=True)
+    source_label = Column(String, nullable=True)
+    is_high_risk = Column(Boolean, nullable=False, default=False)
+    created_by = Column(String, nullable=False)
+    created_at = Column(DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc))
+    updated_at = Column(DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc))
+
+
+class MedicationScheduleRow(Base):
+    """Recurring or PRN schedule for a medication with IANA timezone support."""
+    __tablename__ = "medication_schedules"
+
+    schedule_id = Column(String, primary_key=True)
+    med_id = Column(String, ForeignKey("medications.med_id", ondelete="CASCADE"), nullable=False, index=True)
+    patient_id = Column(String, nullable=False, index=True)
+    schedule_type = Column(String, nullable=False, default="RECURRING")  # RECURRING | PRN
+    time_slots_json = Column(Text, nullable=False, default="[]")
+    timezone = Column(String, nullable=False, default="UTC")
+    prn_min_interval_minutes = Column(Integer, nullable=True)
+    prn_max_daily_doses = Column(Integer, nullable=True)
+    responsible_caregiver_id = Column(String, nullable=True)
+    is_active = Column(Boolean, nullable=False, default=True)
+    created_at = Column(DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc))
+
+
+class MedicationAdministrationRow(Base):
+    """Medication administration record with DB-level uniqueness per scheduled occurrence."""
+    __tablename__ = "medication_administrations"
+
+    admin_id = Column(String, primary_key=True)
+    schedule_id = Column(String, ForeignKey("medication_schedules.schedule_id", ondelete="CASCADE"), nullable=False, index=True)
+    med_id = Column(String, nullable=False, index=True)
+    patient_id = Column(String, nullable=False, index=True)
+    scheduled_for = Column(String, nullable=False)  # Normalized UTC ISO timestamp for occurrence
+    status = Column(String, nullable=False)  # GIVEN | MISSED | REFUSED | HELD
+    recorded_at = Column(DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc))
+    recorded_by = Column(String, nullable=False)
+    notes = Column(Text, nullable=True)
+
+    __table_args__ = (
+        Index("ix_med_admin_schedule_occurrence", "schedule_id", "scheduled_for", unique=True),
+    )
+
+
+class CareTaskRow(Base):
+    """Caregiver task and shift handover note scoped to a patient."""
+    __tablename__ = "care_tasks"
+
+    task_id = Column(String, primary_key=True)
+    patient_id = Column(String, nullable=False, index=True)
+    care_plan_id = Column(String, nullable=True)
+    title = Column(String, nullable=False)
+    category = Column(String, nullable=False, default="DAILY_CARE")
+    responsible_caregiver_id = Column(String, nullable=True)
+    due_at = Column(DateTime(timezone=True), nullable=True)
+    status = Column(String, nullable=False, default="OPEN")  # OPEN | DONE | SKIPPED
+    completed_at = Column(DateTime(timezone=True), nullable=True)
+    completed_by = Column(String, nullable=True)
+    handover_notes = Column(Text, nullable=True)
+    created_by = Column(String, nullable=False)
+    created_at = Column(DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc))
+
+
+class ClinicianPatientAccessRow(Base):
+    """Dedicated clinician-to-patient scoped permissions, strictly separate from caregiver guardianship."""
+    __tablename__ = "clinician_patient_access"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    clinician_id = Column(String, nullable=False, index=True)
+    patient_id = Column(String, nullable=False, index=True)
+    can_read_medical = Column(Boolean, nullable=False, default=True)
+    can_write_clinical = Column(Boolean, nullable=False, default=False)
+    can_author_plans = Column(Boolean, nullable=False, default=False)
+    can_read_emergency = Column(Boolean, nullable=False, default=True)
+    status = Column(String, nullable=False, default="ACTIVE")  # ACTIVE | REVOKED
+    granted_by = Column(String, nullable=True)
+    created_at = Column(DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc))
+    revoked_at = Column(DateTime(timezone=True), nullable=True)
+
+    __table_args__ = (
+        Index("ix_clinician_patient_unique", "clinician_id", "patient_id", unique=True),
+    )
+
+
+# ---------- Phase 3: Typed Daily Care Observations ----------
+
+class CareObservationRow(Base):
+    """Append-only typed daily care observation (falls, behaviour, mobility, hydration/nutrition, sleep)."""
+    __tablename__ = "care_observations"
+
+    obs_id = Column(String, primary_key=True)
+    patient_id = Column(String, nullable=False, index=True)
+    observation_type = Column(String, nullable=False, index=True)
+    observed_at = Column(DateTime(timezone=True), nullable=False, index=True)
+    recorded_at = Column(DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc))
+    source_kind = Column(String, nullable=False, default="CAREGIVER")  # CAREGIVER | CLINICIAN | PATIENT | SENSOR
+    author_id = Column(String, nullable=False)
+    author_role = Column(String, nullable=False)
+    severity = Column(String, nullable=False, default="INFO")  # INFO | CONCERN | URGENT
+    details_json = Column(Text, nullable=False)
+    notes = Column(Text, nullable=True)
+    supersedes_obs_id = Column(String, nullable=True)
+
+    __table_args__ = (
+        Index("ix_care_observations_patient_observed", "patient_id", "observed_at"),
+    )
+
+
 
 # ---------- Lifecycle ----------
 
@@ -481,6 +776,24 @@ async def apply_schema_and_migrations(async_engine) -> None:
                 connection.execute(text("ALTER TABLE alert_records ADD COLUMN escalated_at DATETIME"))
             if "escalated_by" not in alert_cols:
                 connection.execute(text("ALTER TABLE alert_records ADD COLUMN escalated_by TEXT"))
+            if "event_category" not in alert_cols:
+                connection.execute(text("ALTER TABLE alert_records ADD COLUMN event_category TEXT"))
+            if "urgency_level" not in alert_cols:
+                connection.execute(text("ALTER TABLE alert_records ADD COLUMN urgency_level TEXT"))
+            if "source_type" not in alert_cols:
+                connection.execute(text("ALTER TABLE alert_records ADD COLUMN source_type TEXT"))
+            if "title" not in alert_cols:
+                connection.execute(text("ALTER TABLE alert_records ADD COLUMN title TEXT"))
+            if "evidence_summary" not in alert_cols:
+                connection.execute(text("ALTER TABLE alert_records ADD COLUMN evidence_summary TEXT"))
+            if "assigned_responder_id" not in alert_cols:
+                connection.execute(text("ALTER TABLE alert_records ADD COLUMN assigned_responder_id TEXT"))
+            if "resolved_at" not in alert_cols:
+                connection.execute(text("ALTER TABLE alert_records ADD COLUMN resolved_at DATETIME"))
+            if "resolved_by" not in alert_cols:
+                connection.execute(text("ALTER TABLE alert_records ADD COLUMN resolved_by TEXT"))
+            if "resolution_notes" not in alert_cols:
+                connection.execute(text("ALTER TABLE alert_records ADD COLUMN resolution_notes TEXT"))
 
             res_pdr = connection.execute(text("PRAGMA table_info(pdr_states)"))
             pdr_cols = [row[1] for row in res_pdr.fetchall()]
@@ -501,6 +814,30 @@ async def apply_schema_and_migrations(async_engine) -> None:
             ws_cols = [row[1] for row in res_ws.fetchall()]
             if "stream" not in ws_cols:
                 connection.execute(text("ALTER TABLE ws_tickets ADD COLUMN stream TEXT"))
+
+            res_cpl = connection.execute(text("PRAGMA table_info(caregiver_patient_links)"))
+            cpl_cols = [row[1] for row in res_cpl.fetchall()]
+            if "relationship" not in cpl_cols:
+                connection.execute(
+                    text("ALTER TABLE caregiver_patient_links ADD COLUMN relationship TEXT DEFAULT 'family_member'")
+                )
+            if "member_display_name" not in cpl_cols:
+                connection.execute(
+                    text("ALTER TABLE caregiver_patient_links ADD COLUMN member_display_name TEXT")
+                )
+
+            res_sz = connection.execute(text("PRAGMA table_info(safe_zones)"))
+            sz_cols = [row[1] for row in res_sz.fetchall()]
+            if "category" not in sz_cols:
+                connection.execute(
+                    text("ALTER TABLE safe_zones ADD COLUMN category TEXT NOT NULL DEFAULT 'custom'")
+                )
+            connection.execute(
+                text(
+                    "UPDATE safe_zones SET category = 'custom' "
+                    "WHERE category IS NULL OR TRIM(category) = ''"
+                )
+            )
             if "safe_zones_managed" not in consent_cols:
                 connection.execute(text("ALTER TABLE consent_records ADD COLUMN safe_zones_managed BOOLEAN NOT NULL DEFAULT 0"))
                 connection.execute(
@@ -521,6 +858,8 @@ async def apply_schema_and_migrations(async_engine) -> None:
                 connection.execute(text("ALTER TABLE consent_records ADD COLUMN gps_degraded_since DATETIME"))
             if "last_telemetry_received_at" not in consent_cols:
                 connection.execute(text("ALTER TABLE consent_records ADD COLUMN last_telemetry_received_at DATETIME"))
+            if "care_consent_revoked" not in consent_cols:
+                connection.execute(text("ALTER TABLE consent_records ADD COLUMN care_consent_revoked BOOLEAN NOT NULL DEFAULT 0"))
 
             # Enforce at most one active PENDING operational alert per patient & zone for
             # telemetry_silence / gps_degradation (defensively collapse any legacy duplicates first).
@@ -549,6 +888,41 @@ async def apply_schema_and_migrations(async_engine) -> None:
                     "WHERE status = 'PENDING' AND zone_id IN ('telemetry_silence', 'gps_degradation')"
                 )
             )
+
+            # Migrate legacy plaintext companion_sessions.invite_token -> SHA-256 invite_token_hash
+            res_cs = connection.execute(text("PRAGMA table_info(companion_sessions)"))
+            cs_cols = [row[1] for row in res_cs.fetchall()]
+            if "invite_token_hash" not in cs_cols:
+                connection.execute(
+                    text("ALTER TABLE companion_sessions ADD COLUMN invite_token_hash TEXT")
+                )
+            connection.execute(
+                text(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS ix_companion_sessions_invite_token_hash "
+                    "ON companion_sessions (invite_token_hash)"
+                )
+            )
+            legacy_cs_rows = connection.execute(
+                text(
+                    "SELECT session_id, invite_token FROM companion_sessions "
+                    "WHERE invite_token_hash IS NULL AND invite_token IS NOT NULL AND invite_token != ''"
+                )
+            ).fetchall()
+            if legacy_cs_rows:
+                import hashlib
+
+                for cs_id, raw_tok in legacy_cs_rows:
+                    if str(raw_tok).startswith("hashed:"):
+                        continue
+                    tok_hash = hashlib.sha256(str(raw_tok).encode("utf-8")).hexdigest()
+                    connection.execute(
+                        text(
+                            "UPDATE companion_sessions "
+                            "SET invite_token_hash = :th, invite_token = :ph "
+                            "WHERE session_id = :sid"
+                        ),
+                        {"th": tok_hash, "ph": f"hashed:{cs_id}", "sid": cs_id},
+                    )
 
         await conn.run_sync(_migrate_columns)
 

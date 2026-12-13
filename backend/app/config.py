@@ -144,6 +144,31 @@ def get_jwt_secret() -> str:
     return _EPHEMERAL_TEST_JWT_SECRET
 
 
+def get_audit_hmac_key() -> bytes:
+    """
+    Retrieve dedicated HMAC key for non-PII `audit_events.patient_ref_hmac`.
+    If `AUDIT_HMAC_KEY` is set, fails closed if placeholder or shorter than 32 bytes.
+    If unset, logs a warning in production and falls back deterministically to `JWT_SECRET`
+    (never generating a new random key on restart, preserving historical audit lookups).
+    """
+    configured = (os.getenv("AUDIT_HMAC_KEY") or "").strip()
+    if configured:
+        if (
+            configured.upper().startswith("REPLACE_WITH_")
+            or len(configured.encode("utf-8")) < _MIN_JWT_SECRET_BYTES
+        ):
+            raise RuntimeError(
+                "AUDIT_HMAC_KEY must be at least 32 bytes (and non-placeholder) when set."
+            )
+        return configured.encode("utf-8")
+    if is_production():
+        logger.warning(
+            "AUDIT_HMAC_KEY is unset in production; falling back to JWT_SECRET. "
+            "Set a dedicated AUDIT_HMAC_KEY so JWT rotation does not affect audit lookups."
+        )
+    return get_jwt_secret().encode("utf-8")
+
+
 def get_cors_allowed_origins() -> list[str]:
     """Return explicit CORS origins (empty in production unless configured; never '*')."""
     raw = (os.getenv("CORS_ALLOWED_ORIGINS") or "").strip()
@@ -173,6 +198,17 @@ def is_https_enforced() -> bool:
     if is_production():
         return True
     return os.getenv("ENFORCE_HTTPS", "false").lower() in ("1", "true", "yes")
+
+
+def get_trusted_proxy_ips() -> set[str]:
+    """Return explicit peer IPs permitted to assert X-Forwarded-Proto (default loopback only, never '*')."""
+    raw = (os.getenv("TRUSTED_PROXY_IPS") or "").strip()
+    if not raw:
+        return {"127.0.0.1", "::1"}
+    ips = {item.strip() for item in raw.split(",") if item.strip()}
+    if "*" in ips:
+        raise RuntimeError("Wildcard '*' in TRUSTED_PROXY_IPS is forbidden.")
+    return ips
 
 
 def is_cookie_secure() -> bool:
@@ -431,6 +467,18 @@ def validate_startup_config() -> dict[str, object]:
     retention_policy = get_retention_policy()
     auto_escalation_after_sec = get_alert_auto_escalation_after_sec()
     webhook_cfg = get_external_alert_webhook_settings()
+    trusted_proxies = get_trusted_proxy_ips()
+    db_url = (os.getenv("DATABASE_URL") or "").strip()
+    if db_url and not db_url.lower().startswith("sqlite"):
+        raise RuntimeError(
+            "Unsupported DATABASE_URL scheme: Mobility Guardian requires SQLite (sqlite+aiosqlite:///...)."
+        )
+    backup_cfg = get_backup_encryption_settings()
+    if resolved_env == "production" and not backup_cfg["configured"]:
+        raise RuntimeError(
+            "BACKUP_ENCRYPTION_KEY must be set to a valid 256-bit key in production."
+        )
+    audit_hmac_key = get_audit_hmac_key()
 
     summary = {
         "env": resolved_env,
@@ -445,9 +493,11 @@ def validate_startup_config() -> dict[str, object]:
         "behavioral_escalation_enabled": beh_enabled,
         "cors_origin_count": len(cors_origins),
         "ws_origin_count": len(ws_origins),
+        "trusted_proxy_count": len(trusted_proxies),
         "retention_purge_enabled": bool(retention_policy["purge_enabled"]),
         "alert_auto_escalation_after_sec": auto_escalation_after_sec,
         "external_alert_webhook_configured": bool(webhook_cfg["configured"]),
+        "audit_hmac_key_configured": bool((os.getenv("AUDIT_HMAC_KEY") or "").strip()),
     }
     logger.info("Startup configuration validated (non-secret summary): %s", summary)
     return summary

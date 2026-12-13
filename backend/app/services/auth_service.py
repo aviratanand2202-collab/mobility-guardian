@@ -20,6 +20,7 @@ from sqlalchemy import select, update
 from app.config import (
     get_cors_allowed_origins,
     get_jwt_secret,
+    get_trusted_proxy_ips,
     get_ws_allowed_origins,
     is_auth_required,
     is_https_enforced,
@@ -27,6 +28,7 @@ from app.config import (
 )
 from app.db import (
     CaregiverPatientLinkRow,
+    ClinicianPatientAccessRow,
     PatientDeviceRow,
     RefreshSessionRow,
     UserRow,
@@ -35,7 +37,7 @@ from app.db import (
 )
 from app.models import validate_safe_identifier
 
-VALID_HUMAN_ROLES = frozenset({"patient", "caregiver", "technical"})
+VALID_HUMAN_ROLES = frozenset({"patient", "caregiver", "clinician", "technical"})
 VALID_CAREGIVER_LEVELS = frozenset({"primary_guardian", "secondary_caregiver"})
 REFRESH_COOKIE_NAME = "mg_refresh_token"
 DEVICE_TOKEN_PREFIX = "mgd_"
@@ -54,6 +56,10 @@ AccessAction = Literal[
     "dismiss_alert",
     "manage_safety",
     "manage_consent",
+    "read_medical",
+    "write_clinical",
+    "author_plans",
+    "read_emergency",
 ]
 
 
@@ -109,13 +115,24 @@ def _normalize_utc(dt: Optional[datetime]) -> Optional[datetime]:
     return dt.astimezone(timezone.utc)
 
 
+def is_request_https(conn: object) -> bool:
+    """Return True if HTTP/WebSocket connection arrived via HTTPS/WSS or a trusted reverse proxy."""
+    direct_scheme = (getattr(getattr(conn, "url", None), "scheme", None) or "").lower()
+    if direct_scheme in ("https", "wss"):
+        return True
+    peer_ip = (getattr(getattr(conn, "client", None), "host", None) or "").strip()
+    if peer_ip and peer_ip in get_trusted_proxy_ips():
+        headers = getattr(conn, "headers", None) or {}
+        forwarded = (headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
+        return forwarded in ("https", "wss")
+    return False
+
+
 def enforce_https_request(request: Request) -> None:
     """Fail closed if HTTPS transport is required and request used plaintext HTTP."""
     if not is_https_enforced():
         return
-    forwarded = (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
-    scheme = forwarded or (request.url.scheme or "").lower()
-    if scheme != "https":
+    if not is_request_https(request):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="HTTPS is required for authenticated API requests in production.",
@@ -330,6 +347,35 @@ async def authorize_patient_access(
             detail="Action requires an assigned caregiver.",
         )
 
+    if actor.role == "clinician":
+        async with async_session() as session:
+            c_link = (
+                await session.execute(
+                    select(ClinicianPatientAccessRow).where(
+                        ClinicianPatientAccessRow.clinician_id == actor.user_id,
+                        ClinicianPatientAccessRow.patient_id == patient_id,
+                        ClinicianPatientAccessRow.status == "ACTIVE",
+                    )
+                )
+            ).scalar_one_or_none()
+        if c_link is None:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Clinician is not assigned to this patient.",
+            )
+        if action in ("read_medical", "read_patient_data") and c_link.can_read_medical:
+            return "clinician"
+        if action == "write_clinical" and c_link.can_write_clinical:
+            return "clinician"
+        if action == "author_plans" and c_link.can_author_plans:
+            return "clinician"
+        if action == "read_emergency" and c_link.can_read_emergency:
+            return "clinician"
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Clinician lacks permission for this action (no guardian, consent, or device-admin privileges).",
+        )
+
     if actor.role == "caregiver":
         async with async_session() as session:
             link = (
@@ -347,10 +393,10 @@ async def authorize_patient_access(
                 detail="Caregiver is not assigned to this patient.",
             )
         level = link.access_level
-        if action in ("read_patient_data", "read_consent", "dismiss_alert"):
+        if action in ("read_patient_data", "read_consent", "dismiss_alert", "read_medical", "read_emergency"):
             if level in VALID_CAREGIVER_LEVELS:
                 return level
-        if action in ("manage_safety", "manage_consent"):
+        if action in ("manage_safety", "manage_consent", "write_clinical", "author_plans"):
             if level == "primary_guardian":
                 return level
             raise HTTPException(
@@ -622,6 +668,9 @@ async def link_caregiver_patient(
     patient_id: str,
     access_level: str = "primary_guardian",
     granted_by: Optional[str] = None,
+    relationship: Optional[str] = None,
+    member_display_name: Optional[str] = None,
+    allow_legacy_dev: bool = False,
 ) -> CaregiverPatientLinkRow:
     """Create or update an active caregiver-patient ownership link, enforcing at most one active primary guardian."""
     safe_cg = validate_safe_identifier(caregiver_id, "caregiver_id")
@@ -629,13 +678,17 @@ async def link_caregiver_patient(
     if access_level not in VALID_CAREGIVER_LEVELS:
         raise ValueError(f"Invalid access_level: {access_level!r}")
 
+    clean_rel = (relationship or "").strip()[:60] or None
+    clean_label = (member_display_name or "").strip()[:80] or None
     now = datetime.now(timezone.utc)
     async with async_session() as session:
-        cg_user = (
-            await session.execute(select(UserRow).where(UserRow.user_id == safe_cg))
-        ).scalar_one_or_none()
-        if cg_user is None or cg_user.role != "caregiver" or not cg_user.is_active:
-            raise ValueError("Target account must be an active caregiver.")
+        is_legacy_actor = allow_legacy_dev and safe_cg == "__legacy_dev__" and not is_auth_required()
+        if not is_legacy_actor:
+            cg_user = (
+                await session.execute(select(UserRow).where(UserRow.user_id == safe_cg))
+            ).scalar_one_or_none()
+            if cg_user is None or cg_user.role != "caregiver" or not cg_user.is_active:
+                raise ValueError("Target account must be an active caregiver.")
 
         if access_level == "primary_guardian":
             other_primary = (
@@ -665,6 +718,10 @@ async def link_caregiver_patient(
             existing.status = "ACTIVE"
             existing.granted_by = granted_by
             existing.revoked_at = None
+            if clean_rel is not None:
+                existing.relationship = clean_rel
+            if clean_label is not None:
+                existing.member_display_name = clean_label
             row = existing
         else:
             row = CaregiverPatientLinkRow(
@@ -672,6 +729,8 @@ async def link_caregiver_patient(
                 patient_id=safe_pat,
                 access_level=access_level,
                 status="ACTIVE",
+                relationship=clean_rel or "family_member",
+                member_display_name=clean_label,
                 granted_by=granted_by,
                 created_at=now,
             )

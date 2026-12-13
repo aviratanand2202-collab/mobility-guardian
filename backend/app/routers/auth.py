@@ -145,6 +145,36 @@ async def _assigned_patients_for_caregiver(caregiver_id: str) -> list[dict]:
         {
             "patient_id": r.patient_id,
             "access_level": r.access_level,
+            "relationship": getattr(r, "relationship", None) or "family_member",
+            "display_name": getattr(r, "member_display_name", None) or r.patient_id,
+        }
+        for r in rows
+    ]
+
+
+async def _assigned_patients_for_clinician(clinician_id: str) -> list[dict]:
+    from app.db import ClinicianPatientAccessRow
+
+    async with async_session() as session:
+        rows = (
+            await session.execute(
+                select(ClinicianPatientAccessRow)
+                .where(
+                    ClinicianPatientAccessRow.clinician_id == clinician_id,
+                    ClinicianPatientAccessRow.status == "ACTIVE",
+                )
+                .order_by(ClinicianPatientAccessRow.created_at.asc())
+            )
+        ).scalars().all()
+    return [
+        {
+            "patient_id": r.patient_id,
+            "access_level": "clinician",
+            "display_name": r.patient_id,
+            "can_read_medical": bool(r.can_read_medical),
+            "can_write_clinical": bool(r.can_write_clinical),
+            "can_author_plans": bool(r.can_author_plans),
+            "can_read_emergency": bool(r.can_read_emergency),
         }
         for r in rows
     ]
@@ -254,11 +284,12 @@ async def login(request: Request, response: Response, payload: LoginRequest):
     raw_refresh, _ = await create_refresh_session(user.user_id)
     _set_refresh_cookie(response, raw_refresh)
 
-    assigned = (
-        await _assigned_patients_for_caregiver(user.user_id)
-        if user.role == "caregiver"
-        else []
-    )
+    if user.role == "caregiver":
+        assigned = await _assigned_patients_for_caregiver(user.user_id)
+    elif user.role == "clinician":
+        assigned = await _assigned_patients_for_clinician(user.user_id)
+    else:
+        assigned = []
     return {
         "access_token": access_token,
         "token_type": "bearer",
@@ -282,11 +313,12 @@ async def refresh_session(request: Request, response: Response):
     access_token, expires_in = create_access_token(user)
     _set_refresh_cookie(response, next_raw)
 
-    assigned = (
-        await _assigned_patients_for_caregiver(user.user_id)
-        if user.role == "caregiver"
-        else []
-    )
+    if user.role == "caregiver":
+        assigned = await _assigned_patients_for_caregiver(user.user_id)
+    elif user.role == "clinician":
+        assigned = await _assigned_patients_for_clinician(user.user_id)
+    else:
+        assigned = []
     return {
         "access_token": access_token,
         "token_type": "bearer",
@@ -332,18 +364,20 @@ async def logout(
 @router.get("/me")
 async def get_me(actor: AuthenticatedActor = Depends(get_current_actor)):
     if actor.is_legacy_dev:
+        assigned = await _assigned_patients_for_caregiver(actor.user_id)
         return {
             "user_id": actor.user_id,
             "role": "caregiver",
             "email": None,
-            "assigned_patients": [],
+            "assigned_patients": assigned,
             "legacy_dev_mode": True,
         }
-    assigned = (
-        await _assigned_patients_for_caregiver(actor.user_id)
-        if actor.role == "caregiver"
-        else []
-    )
+    if actor.role == "caregiver":
+        assigned = await _assigned_patients_for_caregiver(actor.user_id)
+    elif actor.role == "clinician":
+        assigned = await _assigned_patients_for_clinician(actor.user_id)
+    else:
+        assigned = []
     return {
         "user_id": actor.user_id,
         "role": actor.role,
@@ -361,6 +395,47 @@ async def create_ws_ticket(
         return {"ticket": "__legacy_dev__", "expires_in": 30}
     ticket, expires_in = await issue_ws_ticket(actor, payload.patient_id, stream=payload.stream)
     return {"ticket": ticket, "expires_in": expires_in}
+
+
+@router.get("/caregivers/{patient_id}")
+async def list_patient_caregivers(
+    patient_id: str,
+    actor: AuthenticatedActor = Depends(get_current_actor),
+):
+    """List assigned active primary & secondary caregivers for a patient."""
+    safe_patient = validate_safe_identifier(patient_id, "patient_id")
+    access_level = await authorize_patient_access(actor, safe_patient, action="read_patient_data")
+    can_view_emails = bool(actor.is_legacy_dev or access_level == "primary_guardian")
+
+    async with async_session() as session:
+        rows = (
+            await session.execute(
+                select(CaregiverPatientLinkRow, UserRow)
+                .join(UserRow, UserRow.user_id == CaregiverPatientLinkRow.caregiver_id)
+                .where(
+                    CaregiverPatientLinkRow.patient_id == safe_patient,
+                    CaregiverPatientLinkRow.status == "ACTIVE",
+                    UserRow.is_active == True,  # noqa: E712
+                )
+                .order_by(
+                    (CaregiverPatientLinkRow.access_level == "primary_guardian").desc(),
+                    CaregiverPatientLinkRow.created_at.asc(),
+                )
+            )
+        ).all()
+
+    return [
+        {
+            "caregiver_id": link.caregiver_id,
+            "patient_id": link.patient_id,
+            "display_name": user.display_name or user.user_id,
+            "email": user.email if can_view_emails else None,
+            "access_level": link.access_level,
+            "status": link.status,
+            "created_at": link.created_at.isoformat() if link.created_at else None,
+        }
+        for link, user in rows
+    ]
 
 
 @router.post("/caregivers/assign")
@@ -457,6 +532,16 @@ async def provision_device(
         device_name=payload.device_name,
         created_by=actor.user_id,
     )
+    from app.services.audit_service import record_audit_event
+
+    await record_audit_event(
+        patient_id=safe_patient,
+        actor_id="legacy_dev" if actor.is_legacy_dev else actor.user_id,
+        actor_role="legacy_dev" if actor.is_legacy_dev else actor.role,
+        action="DEVICE_PROVISIONED",
+        entity_type="patient_device",
+        entity_id=row.device_id,
+    )
     return {
         "device_id": row.device_id,
         "patient_id": row.patient_id,
@@ -511,5 +596,16 @@ async def revoke_device(
         await authorize_patient_access(actor, row.patient_id, action="manage_safety")
         row.status = "REVOKED"
         row.revoked_at = datetime.now(timezone.utc)
+        from app.services.audit_service import record_audit_event
+
+        await record_audit_event(
+            patient_id=row.patient_id,
+            actor_id="legacy_dev" if actor.is_legacy_dev else actor.user_id,
+            actor_role="legacy_dev" if actor.is_legacy_dev else actor.role,
+            action="DEVICE_REVOKED",
+            entity_type="patient_device",
+            entity_id=row.device_id,
+            session=session,
+        )
         await session.commit()
     return {"status": "revoked", "device_id": row.device_id, "patient_id": row.patient_id}

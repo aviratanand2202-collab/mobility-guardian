@@ -21,11 +21,14 @@ from app.models import (
     AlertStatus,
     CompanionSessionStatus,
     ConsentRecord,
+    ConsentRevokeRequest,
+    ConsentRevokeScope,
     EndUserConsent,
     GuardianConsent,
     validate_safe_identifier,
 )
 from app.config import get_erasure_admin_token
+from app.services.audit_service import record_audit_event
 from app.services.auth_service import (
     AuthenticatedActor,
     authorize_patient_access,
@@ -166,6 +169,7 @@ async def record_consent(
                     if existing is not None and is_granted_now
                     else None
                 ),
+                care_consent_revoked=(False if is_granted_now else (bool(existing.care_consent_revoked) if existing is not None else False)),
                 updated_by=None if effective_actor.is_legacy_dev else effective_actor.user_id,
             )
             await session.merge(row)
@@ -209,12 +213,125 @@ async def record_consent(
                         updated_at=revoked_now,
                     )
                 )
+            await record_audit_event(
+                patient_id=consent.user_id,
+                actor_id="legacy_dev" if effective_actor.is_legacy_dev else effective_actor.user_id,
+                actor_role="legacy_dev" if effective_actor.is_legacy_dev else effective_actor.role,
+                action="CONSENT_RECORDED" if is_granted_now else "CONSENT_REVOKED",
+                entity_type="consent_record",
+                entity_id=consent.user_id,
+                session=session,
+            )
             await session.commit()
 
     if not is_granted_now:
         await close_user_connections(consent.user_id, code=1008, reason="Consent revoked")
 
     return {"status": "recorded", "user_id": consent.user_id}
+
+
+@router.post("/revoke")
+async def revoke_consent(
+    payload: ConsentRevokeRequest,
+    actor: AuthenticatedActor = Depends(get_current_actor),
+):
+    """
+    Revoke telemetry/monitoring consent (or all consent) while preserving authorized
+    care profile and clinical records unless explicit data erasure is requested.
+    """
+    effective_actor = (
+        actor
+        if isinstance(actor, AuthenticatedActor)
+        else AuthenticatedActor(user_id="__legacy_dev__", role="legacy_dev", is_legacy_dev=True)
+    )
+    await authorize_patient_access(actor, payload.user_id, action="manage_consent")
+
+    now = datetime.now(timezone.utc)
+    actor_id = "legacy_dev" if effective_actor.is_legacy_dev else effective_actor.user_id
+    actor_role = "legacy_dev" if effective_actor.is_legacy_dev else effective_actor.role
+
+    async with get_patient_op_lock(payload.user_id):
+        async with async_session() as session:
+            existing = (
+                await session.execute(
+                    select(ConsentRecordRow).where(ConsentRecordRow.user_id == payload.user_id)
+                )
+            ).scalar_one_or_none()
+            if existing is None:
+                raise HTTPException(status_code=404, detail="Consent record not found.")
+
+            if effective_actor.role == "patient" and not effective_actor.is_legacy_dev:
+                if existing.end_user_consent_applicable:
+                    existing.end_user_granted = False
+                    existing.end_user_granted_at = now
+                else:
+                    existing.guardian_granted = False
+            else:
+                existing.guardian_granted = False
+                if existing.end_user_consent_applicable:
+                    existing.end_user_granted = False
+                    existing.end_user_granted_at = now
+
+            existing.gps_degraded_since = None
+            existing.last_telemetry_received_at = None
+            if payload.scope == ConsentRevokeScope.ALL:
+                existing.care_consent_revoked = True
+            existing.updated_by = None if effective_actor.is_legacy_dev else effective_actor.user_id
+
+            await session.execute(
+                update(CompanionSessionRow)
+                .where(
+                    CompanionSessionRow.patient_id == payload.user_id,
+                    CompanionSessionRow.status.in_([
+                        CompanionSessionStatus.ACTIVE.value,
+                        CompanionSessionStatus.PENDING_INVITE.value,
+                    ]),
+                )
+                .values(
+                    status=CompanionSessionStatus.REVOKED.value,
+                    consent_granted=False,
+                )
+            )
+            await session.execute(
+                update(AlertRecordRow)
+                .where(
+                    AlertRecordRow.user_id == payload.user_id,
+                    AlertRecordRow.zone_id.in_(["telemetry_silence", "gps_degradation", "group_separation"]),
+                    AlertRecordRow.status == AlertStatus.PENDING.value,
+                )
+                .values(status=AlertStatus.AUTO_RESOLVED.value, timestamp=now)
+            )
+            await session.execute(
+                update(GroupSeparationStateRow)
+                .where(GroupSeparationStateRow.patient_id == payload.user_id)
+                .values(
+                    session_id=None,
+                    status="ACCOMPANIMENT_UNVERIFIED",
+                    consecutive_separated=0,
+                    consecutive_united=0,
+                    active_alert_id=None,
+                    updated_at=now,
+                )
+            )
+
+            await record_audit_event(
+                patient_id=payload.user_id,
+                actor_id=actor_id,
+                actor_role=actor_role,
+                action="CONSENT_REVOKED",
+                entity_type="consent_record",
+                entity_id=payload.user_id,
+                session=session,
+            )
+            await session.commit()
+
+    await close_user_connections(payload.user_id, code=1008, reason="Consent revoked")
+    return {
+        "status": "revoked",
+        "user_id": payload.user_id,
+        "scope": payload.scope.value,
+        "care_records_preserved": payload.scope == ConsentRevokeScope.TELEMETRY,
+    }
 
 
 @router.delete("/{user_id}/data")
@@ -306,10 +423,28 @@ async def is_consented(user_id: str) -> bool:
     return True
 
 
+async def require_care_consent_not_fully_revoked(user_id: str) -> None:
+    """
+    Allow authorized care-record reads/writes when telemetry consent was never set or only
+    `scope="telemetry"` was withdrawn, but fail closed (403) when `scope="all"` was revoked.
+    """
+    async with async_session() as session:
+        row = (
+            await session.execute(
+                select(ConsentRecordRow).where(ConsentRecordRow.user_id == user_id)
+            )
+        ).scalar_one_or_none()
+    if row is not None and bool(getattr(row, "care_consent_revoked", False)):
+        raise HTTPException(
+            status_code=403,
+            detail="Full care and monitoring consent has been revoked for this patient.",
+        )
+
+
 def _row_to_consent_record(row: ConsentRecordRow) -> ConsentRecord:
     """Reconstruct a ConsentRecord Pydantic model from a DB row."""
     end_user_consent = None
-    if row.end_user_granted is not None:
+    if row.end_user_granted is not None and row.end_user_granted_at is not None:
         end_user_consent = EndUserConsent(
             granted=row.end_user_granted,
             granted_at=row.end_user_granted_at,

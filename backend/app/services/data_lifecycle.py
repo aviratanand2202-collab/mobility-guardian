@@ -23,13 +23,26 @@ from sqlalchemy import delete, update
 from app.config import get_retention_policy
 from app.db import (
     AlertRecordRow,
+    CareGroupMemberRow,
+    CareGroupRow,
+    CareObservationRow,
+    CarePlanRow,
+    CareTaskRow,
     CaregiverPatientLinkRow,
+    ClinicianPatientAccessRow,
     CompanionSessionRow,
     ConsentRecordRow,
+    DischargePlanRow,
+    FamilyInvitationRow,
     GeofenceStateRow,
     GroupSeparationStateRow,
     LoopStateRow,
+    MedicationAdministrationRow,
+    MedicationRow,
+    MedicationScheduleRow,
     PDRStateRow,
+    PatientCareProfileRow,
+    PatientClinicalRecordRow,
     PatientDeviceRow,
     RefreshSessionRow,
     RiskScoreHistoryRow,
@@ -60,8 +73,12 @@ def describe_retention_status() -> dict[str, Any]:
         "shared_tables_excluded": ["cell_dismissal_states"],
         "never_auto_purged": [
             "consent_records",
+            "audit_events",
             "users",
             "caregiver_patient_links",
+            "family_invitations",
+            "care_groups",
+            "care_group_members",
             "patient_devices",
             "safe_zones",
             "companion_sessions",
@@ -170,6 +187,29 @@ async def erase_patient_data(
     async with get_patient_op_lock(safe_pid):
         async with async_session() as session:
             try:
+                # Remove patient-owned groups and any memberships referencing this patient
+                # before deleting companion_sessions or care_groups.
+                from sqlalchemy import select as sa_select
+
+                owned_group_ids_subq = sa_select(CareGroupRow.group_id).where(
+                    CareGroupRow.primary_patient_id == safe_pid
+                )
+                owned_comp_ids_subq = sa_select(CompanionSessionRow.session_id).where(
+                    CompanionSessionRow.patient_id == safe_pid
+                )
+                gm_res = await session.execute(
+                    delete(CareGroupMemberRow).where(
+                        (CareGroupMemberRow.group_id.in_(owned_group_ids_subq))
+                        | (CareGroupMemberRow.member_id == safe_pid)
+                        | (CareGroupMemberRow.companion_session_id.in_(owned_comp_ids_subq))
+                    )
+                )
+                deleted_counts["care_group_members"] = int(gm_res.rowcount or 0)
+                cg_res = await session.execute(
+                    delete(CareGroupRow).where(CareGroupRow.primary_patient_id == safe_pid)
+                )
+                deleted_counts["care_groups"] = int(cg_res.rowcount or 0)
+
                 table_deletes = [
                     ("risk_score_history", delete(RiskScoreHistoryRow).where(RiskScoreHistoryRow.user_id == safe_pid)),
                     ("wearable_readings", delete(WearableReadingRow).where(WearableReadingRow.user_id == safe_pid)),
@@ -189,17 +229,47 @@ async def erase_patient_data(
                         delete(CaregiverPatientLinkRow).where(CaregiverPatientLinkRow.patient_id == safe_pid),
                     ),
                     (
+                        "family_invitations",
+                        delete(FamilyInvitationRow).where(
+                            (FamilyInvitationRow.target_patient_id == safe_pid)
+                            | (FamilyInvitationRow.inviter_user_id == safe_pid)
+                        ),
+                    ),
+                    (
                         "ws_tickets",
                         delete(WsTicketRow).where(
                             (WsTicketRow.target_patient_id == safe_pid) | (WsTicketRow.actor_id == safe_pid)
                         ),
                     ),
                     ("refresh_sessions", delete(RefreshSessionRow).where(RefreshSessionRow.user_id == safe_pid)),
+                    ("care_observations", delete(CareObservationRow).where(CareObservationRow.patient_id == safe_pid)),
+                    ("care_tasks", delete(CareTaskRow).where(CareTaskRow.patient_id == safe_pid)),
+                    ("medication_administrations", delete(MedicationAdministrationRow).where(MedicationAdministrationRow.patient_id == safe_pid)),
+                    ("medication_schedules", delete(MedicationScheduleRow).where(MedicationScheduleRow.patient_id == safe_pid)),
+                    ("medications", delete(MedicationRow).where(MedicationRow.patient_id == safe_pid)),
+                    ("discharge_plans", delete(DischargePlanRow).where(DischargePlanRow.patient_id == safe_pid)),
+                    ("care_plans", delete(CarePlanRow).where(CarePlanRow.patient_id == safe_pid)),
+                    ("clinician_patient_access", delete(ClinicianPatientAccessRow).where(ClinicianPatientAccessRow.patient_id == safe_pid)),
+                    ("patient_clinical_records", delete(PatientClinicalRecordRow).where(PatientClinicalRecordRow.patient_id == safe_pid)),
+                    ("patient_care_profiles", delete(PatientCareProfileRow).where(PatientCareProfileRow.patient_id == safe_pid)),
                     ("consent_records", delete(ConsentRecordRow).where(ConsentRecordRow.user_id == safe_pid)),
                 ]
                 for name, stmt in table_deletes:
                     res = await session.execute(stmt)
                     deleted_counts[name] = int(res.rowcount or 0)
+
+                from app.services.audit_service import record_audit_event
+
+                await record_audit_event(
+                    patient_id=safe_pid,
+                    actor_id=requested_by or "system",
+                    actor_role="erasure",
+                    action="PATIENT_DATA_ERASED",
+                    entity_type="patient_data",
+                    entity_id=None,
+                    outcome="SUCCESS",
+                    session=session,
+                )
 
                 # Detach erased user_id if referenced as companion_user_id on another patient's session
                 # and clear any cached coordinates sourced from that user.

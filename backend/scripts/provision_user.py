@@ -34,18 +34,47 @@ async def _run(args: argparse.Namespace) -> None:
         )
         print(f"Provisioned user_id={user.user_id} role={user.role} email={user.email}")
         if args.link_patient:
-            if user.role != "caregiver":
-                raise SystemExit("--link-patient requires --role caregiver")
-            link = await link_caregiver_patient(
-                caregiver_id=user.user_id,
-                patient_id=args.link_patient,
-                access_level=args.access_level,
-                granted_by="operator_cli",
-            )
-            print(
-                f"Linked caregiver={link.caregiver_id} -> patient={link.patient_id} "
-                f"access_level={link.access_level}"
-            )
+            if user.role == "caregiver":
+                link = await link_caregiver_patient(
+                    caregiver_id=user.user_id,
+                    patient_id=args.link_patient,
+                    access_level=args.access_level,
+                    granted_by="operator_cli",
+                )
+                print(
+                    f"Linked caregiver={link.caregiver_id} -> patient={link.patient_id} "
+                    f"access_level={link.access_level}"
+                )
+            elif user.role == "clinician":
+                from app.db import ClinicianPatientAccessRow, async_session
+                from sqlalchemy import select
+
+                async with async_session() as session:
+                    existing = (
+                        await session.execute(
+                            select(ClinicianPatientAccessRow).where(
+                                ClinicianPatientAccessRow.clinician_id == user.user_id,
+                                ClinicianPatientAccessRow.patient_id == args.link_patient,
+                            )
+                        )
+                    ).scalar_one_or_none()
+                    if existing is None:
+                        existing = ClinicianPatientAccessRow(
+                            clinician_id=user.user_id,
+                            patient_id=args.link_patient,
+                            granted_by="operator_cli",
+                        )
+                        session.add(existing)
+                    existing.can_read_medical = True
+                    existing.can_write_clinical = True
+                    existing.can_author_plans = True
+                    existing.can_read_emergency = True
+                    existing.status = "ACTIVE"
+                    existing.revoked_at = None
+                    await session.commit()
+                print(f"Linked clinician={user.user_id} -> patient={args.link_patient}")
+            else:
+                raise SystemExit("--link-patient requires --role caregiver or --role clinician")
     finally:
         await dispose_engine()
 
@@ -55,7 +84,7 @@ def main() -> None:
     parser.add_argument("--user-id", required=True)
     parser.add_argument("--email", required=True)
     parser.add_argument("--password", required=True)
-    parser.add_argument("--role", required=True, choices=["patient", "caregiver", "technical"])
+    parser.add_argument("--role", required=True, choices=["patient", "caregiver", "clinician", "technical"])
     parser.add_argument("--display-name", default=None)
     parser.add_argument("--link-patient", default=None)
     parser.add_argument(

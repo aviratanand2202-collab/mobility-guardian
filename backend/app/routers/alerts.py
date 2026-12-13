@@ -23,13 +23,19 @@ from app.db import (
 )
 from app.models import (
     AlertRecord,
+    AlertResolveRequest,
+    AlertSourceType,
     AlertStatus,
     Dismissal,
     EscalateAlertRequest,
+    EventCategory,
+    SafetyIncidentCreate,
     SOSAlertRequest,
+    UrgencyLevel,
     validate_safe_identifier,
 )
 from app.routers.consent import is_consented
+from app.services.audit_service import record_audit_event
 from app.services.auth_service import (
     DEVICE_TOKEN_PREFIX,
     AuthenticatedActor,
@@ -292,6 +298,15 @@ async def trigger_sos_alert(
                     alert_tier=3,
                     status=AlertStatus.PENDING.value,
                     zone_id=SOS_ZONE_ID,
+                    event_category=EventCategory.EMERGENCY_SOS.value,
+                    urgency_level=UrgencyLevel.EMERGENCY.value,
+                    source_type=(
+                        AlertSourceType.PATIENT.value
+                        if actor and not actor.is_legacy_dev and actor.role == "patient"
+                        else AlertSourceType.CAREGIVER.value
+                    ),
+                    title="Emergency SOS Triggered",
+                    evidence_summary=payload.note,
                 )
                 session.add(row)
                 created = True
@@ -308,6 +323,147 @@ async def trigger_sos_alert(
         "created": created,
         "alert": alert_dict,
     }
+
+
+@router.post("/incident", status_code=201)
+async def create_safety_incident(
+    payload: SafetyIncidentCreate,
+    actor: AuthenticatedActor = Depends(get_current_actor),
+):
+    """Record a categorized safety incident (e.g. FALL, DISTRESS, WANDERING) with explicit urgency."""
+    await authorize_patient_access(actor, payload.user_id, action="dismiss_alert")
+    if payload.lat is not None and payload.lng is not None:
+        grid_cell_id = location_to_h3_cell(payload.lat, payload.lng)
+    else:
+        grid_cell_id = "incident_manual"
+
+    tier_map = {
+        UrgencyLevel.INFO: 1,
+        UrgencyLevel.REVIEW: 2,
+        UrgencyLevel.URGENT: 3,
+        UrgencyLevel.EMERGENCY: 3,
+    }
+    alert_tier = tier_map[payload.urgency_level]
+    now = datetime.now(timezone.utc)
+    actor_id = "legacy_dev" if actor.is_legacy_dev else actor.user_id
+    actor_role = "legacy_dev" if actor.is_legacy_dev else actor.role
+    source_type = (
+        AlertSourceType.CLINICIAN.value
+        if actor_role == "clinician"
+        else AlertSourceType.CAREGIVER.value
+    )
+    row = AlertRecordRow(
+        alert_id=uuid4().hex,
+        user_id=payload.user_id,
+        grid_cell_id=grid_cell_id,
+        timestamp=now,
+        alert_tier=alert_tier,
+        status=AlertStatus.PENDING.value,
+        zone_id=payload.zone_id,
+        event_category=payload.event_category.value,
+        urgency_level=payload.urgency_level.value,
+        source_type=source_type,
+        title=payload.title.strip(),
+        evidence_summary=payload.evidence_summary.strip() if payload.evidence_summary else None,
+    )
+    async with get_patient_op_lock(payload.user_id):
+        async with async_session() as session:
+            session.add(row)
+            await record_audit_event(
+                patient_id=payload.user_id,
+                actor_id=actor_id,
+                actor_role=actor_role,
+                action="SAFETY_INCIDENT_RECORDED",
+                entity_type="alert",
+                entity_id=row.alert_id,
+                session=session,
+            )
+            await session.commit()
+            await session.refresh(row)
+
+    alert_dict = _row_to_alert_record(row).model_dump(mode="json")
+    await _push_alert_ws_safe(payload.user_id, alert_dict)
+    return {"status": "created", "alert": alert_dict}
+
+
+@router.post("/{alert_id}/resolve")
+async def resolve_alert(
+    alert_id: str,
+    payload: Optional[AlertResolveRequest] = Body(default=None),
+    actor: AuthenticatedActor = Depends(get_current_actor),
+):
+    """Resolve an active alert with responder attribution and resolution notes."""
+    target_row = await _load_alert_for_action(alert_id, actor, action="dismiss_alert")
+    safe_alert_id = target_row.alert_id
+
+    actor_id = "legacy_dev" if actor.is_legacy_dev else actor.user_id
+    actor_role = "legacy_dev" if actor.is_legacy_dev else actor.role
+    now = datetime.now(timezone.utc)
+    notes = payload.resolution_notes.strip() if payload and payload.resolution_notes else None
+    responder = (
+        payload.assigned_responder_id.strip()
+        if payload and payload.assigned_responder_id
+        else actor_id
+    )
+
+    ws_payload: Optional[dict[str, Any]] = None
+    async with get_patient_op_lock(target_row.user_id):
+        async with async_session() as session:
+            claim_res = await session.execute(
+                update(AlertRecordRow)
+                .where(
+                    AlertRecordRow.alert_id == safe_alert_id,
+                    AlertRecordRow.status.in_(_ACTIVE_ALERT_STATUSES),
+                )
+                .values(
+                    status=AlertStatus.RESOLVED.value,
+                    resolved_at=now,
+                    resolved_by=actor_id,
+                    resolution_notes=notes,
+                    assigned_responder_id=responder,
+                )
+            )
+            if claim_res.rowcount == 0:
+                await session.rollback()
+                current = (
+                    await session.execute(
+                        select(AlertRecordRow).where(AlertRecordRow.alert_id == safe_alert_id)
+                    )
+                ).scalar_one_or_none()
+                if current is None:
+                    raise HTTPException(status_code=404, detail="Alert not found.")
+                if current.status == AlertStatus.RESOLVED.value:
+                    return {
+                        "status": "already_resolved",
+                        "alert_id": safe_alert_id,
+                        "alert": _row_to_alert_record(current).model_dump(mode="json"),
+                    }
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"Cannot resolve alert from status '{current.status}'.",
+                )
+
+            await record_audit_event(
+                patient_id=target_row.user_id,
+                actor_id=actor_id,
+                actor_role=actor_role,
+                action="ALERT_RESOLVED",
+                entity_type="alert",
+                entity_id=safe_alert_id,
+                session=session,
+            )
+            await session.commit()
+            updated = (
+                await session.execute(
+                    select(AlertRecordRow).where(AlertRecordRow.alert_id == safe_alert_id)
+                )
+            ).scalar_one()
+            ws_payload = _row_to_alert_record(updated).model_dump(mode="json")
+
+    if ws_payload is not None:
+        await _push_alert_ws_safe(target_row.user_id, ws_payload)
+
+    return {"status": "resolved", "alert_id": safe_alert_id, "alert": ws_payload}
 
 
 @router.get("/{alert_id}")
@@ -598,6 +754,41 @@ async def dismiss_alert(
     }
 
 
+def _infer_event_category(row: AlertRecordRow) -> EventCategory:
+    raw_cat = getattr(row, "event_category", None)
+    if raw_cat:
+        try:
+            return EventCategory(raw_cat)
+        except ValueError:
+            pass
+    zid = getattr(row, "zone_id", None)
+    if zid == SOS_ZONE_ID:
+        return EventCategory.EMERGENCY_SOS
+    if zid == "gps_degradation":
+        return EventCategory.SIGNAL_DEGRADED
+    if zid == "telemetry_silence":
+        return EventCategory.DEVICE_OFFLINE
+    if zid in ("behavioral_escalation", "loop_detection", "group_separation"):
+        return EventCategory.WANDERING
+    return EventCategory.GEOFENCE_BREACH
+
+
+def _infer_urgency_level(row: AlertRecordRow, category: EventCategory) -> UrgencyLevel:
+    raw_urg = getattr(row, "urgency_level", None)
+    if raw_urg:
+        try:
+            return UrgencyLevel(raw_urg)
+        except ValueError:
+            pass
+    if category == EventCategory.EMERGENCY_SOS:
+        return UrgencyLevel.EMERGENCY
+    if row.alert_tier >= 3:
+        return UrgencyLevel.URGENT
+    if row.alert_tier == 2:
+        return UrgencyLevel.REVIEW
+    return UrgencyLevel.INFO
+
+
 def _row_to_alert_record(row: AlertRecordRow) -> AlertRecord:
     """Reconstruct an AlertRecord Pydantic model from an SQLite row."""
     dismissal = None
@@ -610,6 +801,15 @@ def _row_to_alert_record(row: AlertRecordRow) -> AlertRecord:
             dismissal_count_in_window=min(int(row.dismissal_count_in_window or 0), 3),
         )
     ts = _normalize_utc(row.timestamp) or row.timestamp
+    category = _infer_event_category(row)
+    urgency = _infer_urgency_level(row, category)
+    raw_src = getattr(row, "source_type", None)
+    source_type = None
+    if raw_src:
+        try:
+            source_type = AlertSourceType(raw_src)
+        except ValueError:
+            source_type = None
     return AlertRecord(
         alert_id=row.alert_id,
         user_id=row.user_id,
@@ -623,4 +823,13 @@ def _row_to_alert_record(row: AlertRecordRow) -> AlertRecord:
         acknowledged_by=getattr(row, "acknowledged_by", None),
         escalated_at=_normalize_utc(getattr(row, "escalated_at", None)),
         escalated_by=getattr(row, "escalated_by", None),
+        event_category=category,
+        urgency_level=urgency,
+        source_type=source_type,
+        title=getattr(row, "title", None),
+        evidence_summary=getattr(row, "evidence_summary", None),
+        assigned_responder_id=getattr(row, "assigned_responder_id", None),
+        resolved_at=_normalize_utc(getattr(row, "resolved_at", None)),
+        resolved_by=getattr(row, "resolved_by", None),
+        resolution_notes=getattr(row, "resolution_notes", None),
     )

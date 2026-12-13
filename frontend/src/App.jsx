@@ -1,5 +1,7 @@
 import React, { useState, useEffect, useRef } from 'react'
 import CaregiverDashboard from './components/caregiver/CaregiverDashboard'
+import ClinicianDashboard from './components/caregiver/ClinicianDashboard'
+import FamilyDashboard from './components/family/FamilyDashboard'
 import TechnicalDashboard from './components/technical/TechnicalDashboard'
 import CompanionInvitePortal from './components/companion/CompanionInvitePortal'
 import ModelComparisonDashboard from './components/modelComparison/ModelComparisonDashboard'
@@ -11,10 +13,12 @@ import {
   setAccessToken,
 } from './api/authFetch'
 import { createWsReconnectController } from './api/wsReconnect'
+import { readQueryParamFromWindow, stripQueryParamFromWindow } from './api/inviteUrl'
 
 export default function App() {
   const [authRequired, setAuthRequired] = useState(true)
   const [authChecked, setAuthChecked] = useState(false)
+  const [backendError, setBackendError] = useState(null)
   const [devSimulationEnabled, setDevSimulationEnabled] = useState(false)
   const [publicRegistrationEnabled, setPublicRegistrationEnabled] = useState(false)
   const [currentUser, setCurrentUser] = useState(null)
@@ -24,12 +28,22 @@ export default function App() {
   const [activeView, setActiveView] = useState('caregiver')
   const [userId, setUserId] = useState('test_user_000')
   const [isConnected, setIsConnected] = useState(false)
-  const [companionInviteToken, setCompanionInviteToken] = useState(() => {
+  const [companionInviteToken, setCompanionInviteToken] = useState(() =>
+    readQueryParamFromWindow(typeof window !== 'undefined' ? window : null, 'companion_invite')
+  )
+  const [familyInviteToken, setFamilyInviteToken] = useState(() => {
     if (typeof window !== 'undefined' && window.location?.search) {
-      return new URLSearchParams(window.location.search).get('companion_invite') || null
+      return new URLSearchParams(window.location.search).get('family_invite') || null
     }
     return null
   })
+
+  useEffect(() => {
+    if (companionInviteToken && typeof window !== 'undefined') {
+      stripQueryParamFromWindow(window, 'companion_invite')
+    }
+  }, [companionInviteToken])
+  const [openConsentOnLoadFor, setOpenConsentOnLoadFor] = useState(null)
 
   // Socket status states: 'disconnected' | 'connecting' | 'open' | 'closed' | 'error'
   const [riskWsStatus, setRiskWsStatus] = useState('disconnected')
@@ -105,11 +119,32 @@ export default function App() {
     } else if (usr?.role === 'patient') {
       setActiveView('caregiver')
       setUserId(usr.user_id)
-    } else if (usr?.role === 'caregiver') {
-      setActiveView('caregiver')
+    } else if (usr?.role === 'clinician') {
+      setActiveView('clinician')
       if (Array.isArray(usr.assigned_patients) && usr.assigned_patients.length > 0) {
         setUserId(usr.assigned_patients[0].patient_id)
+      } else {
+        setUserId('')
       }
+    } else if (usr?.role === 'caregiver') {
+      setActiveView('family')
+      if (Array.isArray(usr.assigned_patients) && usr.assigned_patients.length > 0) {
+        setUserId(usr.assigned_patients[0].patient_id)
+      } else {
+        setUserId('')
+      }
+    }
+  }
+
+  const refreshCurrentUserProfile = async () => {
+    try {
+      const res = await fetch('/api/auth/me')
+      if (!res.ok) return
+      const data = await res.json()
+      currentUserRef.current = data
+      setCurrentUser(data)
+    } catch {
+      // Ignore transient refresh failure
     }
   }
 
@@ -122,6 +157,9 @@ export default function App() {
     setAccessToken(null)
     currentUserRef.current = null
     setCurrentUser(null)
+    if (authRequiredRef.current) {
+      setUserId('')
+    }
     disconnectSockets()
     clearAllPatientState()
   }
@@ -132,15 +170,21 @@ export default function App() {
       setAccessToken(null)
       currentUserRef.current = null
       setCurrentUser(null)
+      if (authRequiredRef.current) {
+        setUserId('')
+      }
       disconnectSockets()
       clearAllPatientState()
     })
 
     let cancelled = false
+    let retryTimer = null
+
     const bootstrapAuth = async () => {
       let reqAuth = true
       let devSim = false
       let pubReg = false
+      let capErr = null
       try {
         const capRes = await fetch('/api/auth/capabilities')
         if (capRes.ok) {
@@ -148,19 +192,23 @@ export default function App() {
           reqAuth = Boolean(capData.auth_required)
           devSim = Boolean(capData.dev_simulation_enabled)
           pubReg = Boolean(capData.public_registration_enabled)
+        } else {
+          capErr = `Backend capabilities endpoint returned HTTP ${capRes.status}. Verify the FastAPI server is running on port 8000.`
         }
       } catch {
         reqAuth = true
         devSim = false
         pubReg = false
+        capErr = 'Unable to reach backend API (/api/auth/capabilities). Verify the FastAPI server is running on port 8000.'
       }
       if (cancelled) return
+      setBackendError(capErr)
       authRequiredRef.current = reqAuth
       setAuthRequired(reqAuth)
       setDevSimulationEnabled(devSim)
       setPublicRegistrationEnabled(pubReg)
 
-      if (reqAuth) {
+      if (reqAuth && !capErr) {
         const refreshed = await refreshAuthSession()
         if (!cancelled && refreshed?.user) {
           handleAuthSuccess(refreshed)
@@ -168,16 +216,23 @@ export default function App() {
       }
       if (!cancelled) {
         setAuthChecked(true)
+        if (capErr) {
+          retryTimer = setTimeout(() => {
+            if (!cancelled) bootstrapAuth()
+          }, 2000)
+        }
       }
     }
     bootstrapAuth()
     return () => {
       cancelled = true
+      if (retryTimer) clearTimeout(retryTimer)
     }
   }, [])
 
-  // Clean up sockets and pending reconnect timers on unmount
+  // Clean up sockets and pending reconnect timers on unmount (and re-arm on StrictMode remount)
   useEffect(() => {
+    wsControllerRef.current = createWsReconnectController()
     return () => {
       getWsController().cancel({ manual: true, unmount: true })
       disconnectSockets()
@@ -216,8 +271,6 @@ export default function App() {
     setAlertWsStatus('disconnected')
     setIsConnected(false)
     setRiskMessages([])
-    setLatestWearable(null)
-    setSafeZones([])
     setAlertsLoading(false)
     setAlertsError(null)
     console.info('[Dashboard] disconnectSockets() complete.')
@@ -225,6 +278,12 @@ export default function App() {
 
   const openStreamSession = (targetUserId, { isReconnect = false } = {}) => {
     if (!targetUserId || !targetUserId.trim()) return
+    if (
+      authRequiredRef.current &&
+      (currentUserRef.current?.role === 'technical' || currentUserRef.current?.role === 'clinician')
+    ) {
+      return
+    }
 
     const trimmedUser = targetUserId.trim()
     activeUserRef.current = trimmedUser
@@ -251,6 +310,7 @@ export default function App() {
           setAlertWsStatus('closed')
           setIsConnected(false)
           if (closeEv?.code === 1008 && activeUserRef.current === trimmedUser) {
+            latestWearableRef.current = null
             setAlertMessages([])
             setSafeZones([])
             setLatestWearable(null)
@@ -546,6 +606,21 @@ export default function App() {
     fetchHistory(userId.trim())
   }, [userId])
 
+  // Once auth capabilities and refresh session resolve, load initial patient history if permitted
+  useEffect(() => {
+    if (!authChecked) return
+    const trimmed = (userId || '').trim()
+    if (!trimmed) return
+    if (
+      authRequiredRef.current &&
+      (!getAccessToken() ||
+        currentUserRef.current?.role === 'technical' ||
+        currentUserRef.current?.role === 'clinician')
+    )
+      return
+    fetchHistory(trimmed)
+  }, [authChecked, authRequired, currentUser?.user_id, currentUser?.role])
+
   const fetchHistory = async (targetUserId) => {
     if (!targetUserId || !targetUserId.trim()) {
       setHistoryEntries([])
@@ -559,7 +634,12 @@ export default function App() {
     }
 
     const trimmedId = targetUserId.trim()
-    if (authRequiredRef.current && (!getAccessToken() || currentUser?.role === 'technical')) {
+    if (
+      authRequiredRef.current &&
+      (!getAccessToken() ||
+        currentUserRef.current?.role === 'technical' ||
+        currentUserRef.current?.role === 'clinician')
+    ) {
       return
     }
     const isSameUserRefresh = loadedUserRef.current === trimmedId
@@ -589,6 +669,36 @@ export default function App() {
     try {
       const res = await fetch(`/api/risk-history/${encodeURIComponent(trimmedId)}?limit=100`)
       if (!res.ok) {
+        if (res.status === 403 && fetchId === activeFetchIdRef.current) {
+          try {
+            const cRes = await fetch(`/api/consent/${encodeURIComponent(trimmedId)}`)
+            if (cRes.ok) {
+              const cData = await cRes.json()
+              const cGranted = Boolean(cData?.guardian_consent?.granted) && (
+                cData?.end_user_consent_applicable
+                  ? Boolean(cData?.end_user_consent?.granted)
+                  : true
+              )
+              if (!cGranted && fetchId === activeFetchIdRef.current) {
+                setPatientStatus({ exists: true, isConsented: false })
+                latestRiskTsRef.current = null
+                latestWearableRef.current = null
+                setCurrentLocation(null)
+                setLocationHistory([])
+                setTrailMetadata([])
+                setHistoryEntries([])
+                setLatestWearable(null)
+                setSafeZones([])
+                setAlertMessages([])
+                setAlertsError(null)
+                setHistoryError(null)
+                return
+              }
+            }
+          } catch {
+            // Fall through to standard HTTP error handling
+          }
+        }
         throw new Error(`HTTP ${res.status}: ${res.statusText}`)
       }
       const data = await res.json()
@@ -709,10 +819,14 @@ export default function App() {
                 latestWearableRef.current = restWearable
                 setLatestWearable(restWearable)
               }
-            } else if (latestWearableRef.current == null) {
+            } else {
+              latestWearableRef.current = null
               setLatestWearable(null)
             }
           }
+        } else if ((wearRes.status === 401 || wearRes.status === 403) && fetchId === activeFetchIdRef.current) {
+          latestWearableRef.current = null
+          setLatestWearable(null)
         }
       } catch (wearErr) {
         console.warn('Wearable fetch non-blocking warning:', wearErr)
@@ -762,7 +876,12 @@ export default function App() {
   const fetchAlerts = async (targetId) => {
     const id = (targetId || userId || '').trim()
     if (!id) return
-    if (authRequiredRef.current && (!getAccessToken() || currentUser?.role === 'technical')) {
+    if (
+      authRequiredRef.current &&
+      (!getAccessToken() ||
+        currentUserRef.current?.role === 'technical' ||
+        currentUserRef.current?.role === 'clinician')
+    ) {
       return
     }
 
@@ -785,6 +904,15 @@ export default function App() {
           setAlertMessages([])
           setSafeZones([])
           setPatientStatus((prev) => (prev ? { ...prev, isConsented: false } : { exists: true, isConsented: false }))
+          try {
+            const errBody = await res.clone().json()
+            if (typeof errBody?.detail === 'string' && errBody.detail.toLowerCase().includes('consent')) {
+              setAlertsError(null)
+              return
+            }
+          } catch {
+            // Non-JSON 403 retains explicit error banner below
+          }
         }
         throw new Error(`HTTP ${res.status}: ${res.statusText}`)
       }
@@ -853,19 +981,25 @@ export default function App() {
   useEffect(() => {
     if (!userId || !userId.trim()) return
     if (authRequired && !currentUser) return
-    if (authRequired && currentUser?.role === 'technical') return
+    if (authRequired && (currentUser?.role === 'technical' || currentUser?.role === 'clinician')) return
+    if (activeView === 'family' || activeView === 'comparison' || activeView === 'clinician') return
     fetchAlerts(userId)
     const interval = setInterval(() => {
       fetchAlerts(userId)
       refreshSafeZones(userId)
     }, 2500)
     return () => clearInterval(interval)
-  }, [userId, authRequired, currentUser])
+  }, [userId, authRequired, currentUser, activeView])
 
   const refreshSafeZones = async (targetId) => {
     const id = (targetId || userId || '').trim()
     if (!id) return
-    if (authRequiredRef.current && (!getAccessToken() || currentUser?.role === 'technical')) {
+    if (
+      authRequiredRef.current &&
+      (!getAccessToken() ||
+        currentUserRef.current?.role === 'technical' ||
+        currentUserRef.current?.role === 'clinician')
+    ) {
       return
     }
     try {
@@ -955,7 +1089,7 @@ export default function App() {
 
   // Synchronize document.body theme class with active view (Serene Hearth vs Technical)
   useEffect(() => {
-    if (activeView === 'caregiver') {
+    if (activeView === 'caregiver' || activeView === 'family') {
       document.body.classList.remove('caregiver-dark-theme')
       document.body.classList.remove('technical-theme')
       document.body.classList.add('caregiver-serene-theme')
@@ -1000,6 +1134,7 @@ export default function App() {
       ? currentUser?.assigned_patients?.find((p) => p.patient_id === (userId || '').trim())?.access_level || 'secondary_caregiver'
       : 'primary_guardian'
   const canShowCaregiver = !authRequired || serverRole === 'caregiver' || serverRole === 'patient'
+  const canShowClinician = authRequired && serverRole === 'clinician'
   const canShowTechnical = !authRequired || serverRole === 'technical'
   const canShowComparison = !authRequired || serverRole === 'technical' || serverRole === 'caregiver'
 
@@ -1014,6 +1149,23 @@ export default function App() {
   if (!companionInviteToken && authRequired && !currentUser) {
     return (
       <div className="container">
+        {backendError && (
+          <div
+            role="alert"
+            style={{
+              maxWidth: '520px',
+              margin: '24px auto 0 auto',
+              padding: '12px 16px',
+              borderRadius: '10px',
+              background: '#fef2f2',
+              color: '#991b1b',
+              border: '1px solid #fecaca',
+              fontSize: '13px',
+            }}
+          >
+            <strong>Backend Service Unavailable:</strong> {backendError}
+          </div>
+        )}
         <LoginView
           onAuthenticated={handleAuthSuccess}
           publicRegistrationEnabled={publicRegistrationEnabled}
@@ -1022,11 +1174,48 @@ export default function App() {
     )
   }
 
+  const canShowFamily = canShowCaregiver && serverRole !== 'patient'
+
+  const clearFamilyInviteToken = () => {
+    setFamilyInviteToken(null)
+    if (typeof window !== 'undefined' && window.location?.search) {
+      const params = new URLSearchParams(window.location.search)
+      if (params.has('family_invite')) {
+        params.delete('family_invite')
+        const nextSearch = params.toString()
+        window.history?.replaceState?.(
+          {},
+          '',
+          `${window.location.pathname}${nextSearch ? `?${nextSearch}` : ''}`
+        )
+      }
+    }
+  }
+
+  const handleOpenMemberFromFamily = (targetPatientId, options = {}) => {
+    const cleanTarget = (targetPatientId || '').trim()
+    if (!cleanTarget) return
+    if (cleanTarget !== (userId || '').trim()) {
+      if (isConnected) {
+        disconnectSockets()
+      }
+      setUserId(cleanTarget)
+    }
+    setOpenConsentOnLoadFor(options?.openConsent ? cleanTarget : null)
+    setActiveView('caregiver')
+  }
+
   const effectiveView =
     activeView === 'comparison' && canShowComparison
       ? 'comparison'
       : activeView === 'technical' && canShowTechnical
       ? 'technical'
+      : activeView === 'clinician' && canShowClinician
+      ? 'clinician'
+      : activeView === 'family' && canShowFamily
+      ? 'family'
+      : canShowClinician
+      ? 'clinician'
       : canShowCaregiver
       ? 'caregiver'
       : canShowTechnical
@@ -1034,15 +1223,21 @@ export default function App() {
       : 'comparison'
 
   return (
-    <div className={`container ${effectiveView === 'caregiver' ? 'caregiver-mode-active' : 'technical-mode-active'}`}>
-      {/* Companion Invitation Portal (Active when invite token is in URL) */}
+    <div
+      className={`container ${
+        effectiveView === 'caregiver' || effectiveView === 'family'
+          ? 'caregiver-mode-active'
+          : 'technical-mode-active'
+      }`}
+    >
+      {/* Companion Invitation Portal (Active when invite token is captured) */}
       {companionInviteToken && (
         <CompanionInvitePortal
           inviteToken={companionInviteToken}
           onClose={() => {
             setCompanionInviteToken(null)
-            if (typeof window !== 'undefined' && window.history?.replaceState) {
-              window.history.replaceState({}, '', window.location.pathname)
+            if (typeof window !== 'undefined') {
+              stripQueryParamFromWindow(window, 'companion_invite')
             }
           }}
         />
@@ -1051,6 +1246,15 @@ export default function App() {
       {/* Top View Mode Switcher & Authenticated Session Strip */}
       <div className="view-mode-bar" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '10px' }}>
         <div className="view-mode-toggle">
+          {canShowFamily && (
+            <button
+              type="button"
+              className={`view-toggle-btn ${effectiveView === 'family' ? 'active' : ''}`}
+              onClick={() => setActiveView('family')}
+            >
+              👨‍👩‍👧‍👦 Family Hub
+            </button>
+          )}
           {canShowCaregiver && (
             <button
               type="button"
@@ -1058,6 +1262,15 @@ export default function App() {
               onClick={() => setActiveView('caregiver')}
             >
               🛡️ {serverRole === 'patient' ? 'My Safety View' : 'Caregiver View'}
+            </button>
+          )}
+          {canShowClinician && (
+            <button
+              type="button"
+              className={`view-toggle-btn ${effectiveView === 'clinician' ? 'active' : ''}`}
+              onClick={() => setActiveView('clinician')}
+            >
+              🩺 Clinician View
             </button>
           )}
           {canShowTechnical && (
@@ -1098,6 +1311,22 @@ export default function App() {
       {/* Render active interface: authorized by server role */}
       {effectiveView === 'comparison' ? (
         <ModelComparisonDashboard />
+      ) : effectiveView === 'clinician' ? (
+        <ClinicianDashboard
+          userId={userId}
+          setUserId={setUserId}
+          assignedPatients={currentUser?.assigned_patients || []}
+        />
+      ) : effectiveView === 'family' ? (
+        <FamilyDashboard
+          currentUser={currentUser}
+          authRequired={authRequired}
+          selectedPatientId={userId}
+          pendingInviteToken={familyInviteToken}
+          onClearPendingInviteToken={clearFamilyInviteToken}
+          onOpenMember={handleOpenMemberFromFamily}
+          onMembersChanged={refreshCurrentUserProfile}
+        />
       ) : effectiveView === 'caregiver' ? (
         <CaregiverDashboard
           userId={userId}
@@ -1131,6 +1360,12 @@ export default function App() {
           assignedPatients={currentUser?.assigned_patients || []}
           userRole={serverRole || 'caregiver'}
           onSwitchToTechnical={canShowTechnical ? () => setActiveView('technical') : null}
+          onBackToFamily={canShowFamily ? () => setActiveView('family') : null}
+          autoOpenConsentFor={openConsentOnLoadFor}
+          onClearAutoOpenConsent={() => setOpenConsentOnLoadFor(null)}
+          pendingFamilyInviteToken={familyInviteToken}
+          onClearPendingFamilyInviteToken={clearFamilyInviteToken}
+          onConsentUpdated={() => fetchHistory(userId)}
         />
       ) : (
         <TechnicalDashboard
