@@ -5,6 +5,7 @@ primary-to-secondary escalation, dismissal with cell quarantine, and retrieval.
 from datetime import datetime, timezone
 import json
 import logging
+import math
 from typing import Any, List, Optional
 from uuid import uuid4
 
@@ -17,7 +18,7 @@ from app.db import (
     AlertRecordRow,
     CaregiverPatientLinkRow,
     CellDismissalStateRow,
-    PDRStateRow,
+    ConsentRecordRow,
     RiskScoreHistoryRow,
     UserRow,
 )
@@ -102,35 +103,68 @@ async def _authenticate_sos_caller(
     return actor
 
 
+def _extract_h3_from_output_json(raw_json: Optional[str]) -> Optional[str]:
+    """Extract an H3 cell from serialized RiskScoreOutput JSON via coordinates or stored grid_cell_id."""
+    if not raw_json:
+        return None
+    try:
+        parsed = json.loads(raw_json)
+    except Exception:
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    loc = parsed.get("location")
+    if isinstance(loc, dict):
+        lat = loc.get("lat")
+        lng = loc.get("lng")
+        if (
+            isinstance(lat, (int, float))
+            and not isinstance(lat, bool)
+            and isinstance(lng, (int, float))
+            and not isinstance(lng, bool)
+            and math.isfinite(float(lat))
+            and math.isfinite(float(lng))
+            and -90.0 <= float(lat) <= 90.0
+            and -180.0 <= float(lng) <= 180.0
+        ):
+            return location_to_h3_cell(float(lat), float(lng))
+    cell = parsed.get("grid_cell_id")
+    if isinstance(cell, str) and cell.strip():
+        return cell.strip()
+    return None
+
+
 async def _resolve_sos_grid_cell(session, payload: SOSAlertRequest) -> str:
     if payload.lat is not None and payload.lng is not None:
         return location_to_h3_cell(float(payload.lat), float(payload.lng))
     if payload.grid_cell_id:
         return payload.grid_cell_id
 
-    hist_row = (
+    hist_rows = (
         await session.execute(
             select(RiskScoreHistoryRow)
             .where(RiskScoreHistoryRow.user_id == payload.user_id)
             .order_by(RiskScoreHistoryRow.timestamp.desc(), RiskScoreHistoryRow.id.desc())
+            .limit(5)
         )
-    ).scalars().first()
-    if hist_row is not None and hist_row.payload_json:
-        try:
-            hist_data = json.loads(hist_row.payload_json)
-            loc = hist_data.get("location") or {}
-            if loc.get("lat") is not None and loc.get("lng") is not None:
-                return location_to_h3_cell(float(loc["lat"]), float(loc["lng"]))
-        except Exception:
-            pass
+    ).scalars().all()
+    for hist_row in hist_rows:
+        extracted = _extract_h3_from_output_json(getattr(hist_row, "raw_output_json", None))
+        if extracted:
+            return extracted
+        if getattr(hist_row, "grid_cell_id", None):
+            return hist_row.grid_cell_id
 
-    pdr_row = (
+    consent_row = (
         await session.execute(
-            select(PDRStateRow).where(PDRStateRow.user_id == payload.user_id)
+            select(ConsentRecordRow).where(ConsentRecordRow.user_id == payload.user_id)
         )
     ).scalar_one_or_none()
-    if pdr_row is not None and pdr_row.last_lat is not None and pdr_row.last_lng is not None:
-        return location_to_h3_cell(float(pdr_row.last_lat), float(pdr_row.last_lng))
+    if consent_row is not None:
+        for cached_json in (consent_row.last_valid_output_json, consent_row.last_degraded_output_json):
+            extracted = _extract_h3_from_output_json(cached_json)
+            if extracted:
+                return extracted
 
     last_alert = (
         await session.execute(
@@ -262,7 +296,7 @@ async def trigger_sos_alert(
     Supports patient/assigned-caregiver JWTs and patient-bound device tokens (`mgd_...`).
     Bypassing H3 dismissal quarantine ensures SOS cannot be suppressed by prior safe dismissals.
     """
-    await _authenticate_sos_caller(request, payload.user_id)
+    actor = await _authenticate_sos_caller(request, payload.user_id)
     if not await is_consented(payload.user_id):
         raise HTTPException(status_code=403, detail="Consent not granted or revoked for this patient.")
 

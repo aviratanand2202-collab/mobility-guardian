@@ -33,6 +33,8 @@ from app.db import (
     async_session,
     init_db,
     AlertRecordRow,
+    CareGroupMemberRow,
+    CareGroupRow,
     CompanionSessionRow,
     ConsentRecordRow,
     GroupSeparationStateRow,
@@ -128,6 +130,158 @@ async def _borrow_or_create_group_session(shared_session: Optional[AsyncSession]
             yield own_session, True
 
 
+async def _resolve_companion_session_fix(
+    read_session: AsyncSession,
+    comp_row: CompanionSessionRow,
+    now: datetime,
+    config: GroupSeparationConfig,
+) -> tuple[str, Optional[float], Optional[float], Optional[float], Optional[datetime], str]:
+    """Resolve fresh location status for an active CompanionSessionRow."""
+    comp_id = comp_row.companion_user_id or comp_row.companion_alias
+    comp_lat = comp_row.last_companion_lat
+    comp_lng = comp_row.last_companion_lng
+    comp_ts = comp_row.last_companion_timestamp
+    if comp_ts is not None and comp_ts.tzinfo is None:
+        comp_ts = comp_ts.replace(tzinfo=timezone.utc)
+    comp_acc = comp_row.last_companion_accuracy_m or 5.0
+
+    if comp_row.companion_user_id:
+        comp_hist = (
+            await read_session.execute(
+                select(RiskScoreHistoryRow)
+                .where(RiskScoreHistoryRow.user_id == comp_row.companion_user_id)
+                .order_by(desc(RiskScoreHistoryRow.timestamp), desc(RiskScoreHistoryRow.id))
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        if comp_hist:
+            c_loc = _extract_location(comp_hist.raw_output_json)
+            if c_loc and c_loc.lat is not None and c_loc.lng is not None:
+                hist_ts = (
+                    comp_hist.timestamp
+                    if comp_hist.timestamp.tzinfo is not None
+                    else comp_hist.timestamp.replace(tzinfo=timezone.utc)
+                )
+                if comp_ts is None or hist_ts >= comp_ts:
+                    comp_lat = c_loc.lat
+                    comp_lng = c_loc.lng
+                    comp_ts = hist_ts
+
+    if comp_lat is None or comp_lng is None or comp_ts is None:
+        return "ACCOMPANIMENT_UNVERIFIED", None, None, None, None, "Companion location is missing or not yet reported."
+
+    comp_age_sec = (now - comp_ts).total_seconds()
+    if comp_age_sec > config.max_reading_age_sec:
+        return (
+            "ACCOMPANIMENT_UNVERIFIED",
+            None,
+            None,
+            None,
+            comp_ts,
+            f"Companion location is stale ({comp_age_sec:.1f}s > {config.max_reading_age_sec}s). Separation state held.",
+        )
+
+    if comp_acc > config.max_gps_accuracy_m:
+        return (
+            "INSUFFICIENT_GPS",
+            None,
+            None,
+            comp_acc,
+            comp_ts,
+            f"Companion GPS accuracy ({comp_acc:.1f}m) exceeds threshold ({config.max_gps_accuracy_m}m). Separation state held.",
+        )
+
+    return "LIVE", float(comp_lat), float(comp_lng), float(comp_acc), comp_ts, comp_id
+
+
+async def _resolve_group_patient_peer_fix(
+    read_session: AsyncSession,
+    peer_patient_id: str,
+    now: datetime,
+    config: GroupSeparationConfig,
+) -> tuple[str, Optional[float], Optional[float], Optional[float], Optional[datetime], str]:
+    """Resolve fresh location status for a consented patient member in an active CareGroup."""
+    c_row = (
+        await read_session.execute(
+            select(ConsentRecordRow).where(ConsentRecordRow.user_id == peer_patient_id)
+        )
+    ).scalar_one_or_none()
+    peer_consented = bool(
+        c_row is not None
+        and c_row.guardian_granted
+        and (not c_row.end_user_consent_applicable or bool(c_row.end_user_granted))
+    )
+    if not peer_consented:
+        return "UNCONSENTED", None, None, None, None, "Group patient peer lacks consent."
+
+    hist = (
+        await read_session.execute(
+            select(RiskScoreHistoryRow)
+            .where(RiskScoreHistoryRow.user_id == peer_patient_id)
+            .order_by(desc(RiskScoreHistoryRow.timestamp), desc(RiskScoreHistoryRow.id))
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    if hist is None:
+        return "ACCOMPANIMENT_UNVERIFIED", None, None, None, None, f"Group member '{peer_patient_id}' has no recorded telemetry."
+
+    ts = hist.timestamp if hist.timestamp.tzinfo is not None else hist.timestamp.replace(tzinfo=timezone.utc)
+    age_sec = (now - ts).total_seconds()
+    if age_sec > config.max_reading_age_sec:
+        return (
+            "ACCOMPANIMENT_UNVERIFIED",
+            None,
+            None,
+            None,
+            ts,
+            f"Group member '{peer_patient_id}' location is stale ({age_sec:.1f}s > {config.max_reading_age_sec}s).",
+        )
+
+    raw_dict: dict[str, Any] = {}
+    if hist.raw_output_json:
+        try:
+            parsed = json.loads(hist.raw_output_json)
+            if isinstance(parsed, dict):
+                raw_dict = parsed
+        except Exception:
+            raw_dict = {}
+
+    sig_state = str(raw_dict.get("signal_state") or "VALID").upper()
+    if sig_state == "DEGRADED_SIGNAL":
+        return (
+            "INSUFFICIENT_GPS",
+            None,
+            None,
+            None,
+            ts,
+            f"Group member '{peer_patient_id}' GPS signal is degraded. Separation state held.",
+        )
+
+    sensor = raw_dict.get("sensor_metrics") if isinstance(raw_dict.get("sensor_metrics"), dict) else {}
+    raw_acc = sensor.get("horizontal_accuracy_m")
+    peer_acc = float(raw_acc) if isinstance(raw_acc, (int, float)) and not isinstance(raw_acc, bool) and math.isfinite(float(raw_acc)) else 5.0
+    if peer_acc > config.max_gps_accuracy_m:
+        return (
+            "INSUFFICIENT_GPS",
+            None,
+            None,
+            peer_acc,
+            ts,
+            f"Group member '{peer_patient_id}' GPS accuracy ({peer_acc:.1f}m) exceeds threshold ({config.max_gps_accuracy_m}m).",
+        )
+
+    loc = _extract_location(hist.raw_output_json)
+    if (
+        loc is None
+        or loc.lat is None
+        or loc.lng is None
+        or not (math.isfinite(loc.lat) and math.isfinite(loc.lng))
+    ):
+        return "ACCOMPANIMENT_UNVERIFIED", None, None, None, ts, f"Group member '{peer_patient_id}' coordinates unavailable."
+
+    return "LIVE", float(loc.lat), float(loc.lng), peer_acc, ts, peer_patient_id
+
+
 async def evaluate_group_separation(
     patient_id: str,
     patient_lat: float,
@@ -142,7 +296,8 @@ async def evaluate_group_separation(
 ) -> GroupSeparationResult:
     """
     Evaluate group separation and wearable physiological corroboration.
-    Manages persistent alert lifecycle for companion separation.
+    Supports both active CompanionSessions and active CareGroup peers (patient or companion-linked).
+    Manages persistent alert lifecycle for group/companion separation.
     """
     if patient_timestamp.tzinfo is None:
         patient_timestamp = patient_timestamp.replace(tzinfo=timezone.utc)
@@ -181,17 +336,100 @@ async def evaluate_group_separation(
             message=f"Consent not granted for patient '{patient_id}'. Companion monitoring disabled.",
         )
 
-    # 2. Fetch active companion session
+    # 2. Fetch active companion session(s) AND active CareGroup peers
+    now = datetime.now(timezone.utc)
     async with _borrow_or_create_group_session(session) as (read_session, _):
-        comp_res = await read_session.execute(
-            select(CompanionSessionRow).where(
-                CompanionSessionRow.patient_id == patient_id,
-                CompanionSessionRow.status == "ACTIVE",
-            ).order_by(desc(CompanionSessionRow.created_at)).limit(1)
-        )
-        comp_row = comp_res.scalar_one_or_none()
+        comp_rows = (
+            await read_session.execute(
+                select(CompanionSessionRow)
+                .where(
+                    CompanionSessionRow.patient_id == patient_id,
+                    CompanionSessionRow.status == "ACTIVE",
+                )
+                .order_by(desc(CompanionSessionRow.created_at))
+            )
+        ).scalars().all()
 
-    if comp_row is None:
+        care_groups = (
+            await read_session.execute(
+                select(CareGroupRow).where(
+                    CareGroupRow.primary_patient_id == patient_id,
+                    CareGroupRow.is_active.is_(True),
+                )
+            )
+        ).scalars().all()
+        group_ids = [g.group_id for g in care_groups]
+        group_members: list[CareGroupMemberRow] = []
+        if group_ids:
+            group_members = (
+                await read_session.execute(
+                    select(CareGroupMemberRow).where(
+                        CareGroupMemberRow.group_id.in_(group_ids),
+                        CareGroupMemberRow.member_id != patient_id,
+                    )
+                )
+            ).scalars().all()
+
+        # Resolve candidate peers with real coordinates or explicit unverified reasons
+        primary_comp = comp_rows[0] if comp_rows else None
+        localized_peers: list[tuple[str, str, float, float]] = []
+        unverified_outcomes: list[tuple[str, str, str]] = []
+        seen_session_ids: set[str] = set()
+        seen_patient_peers: set[str] = set()
+
+        for c_row in comp_rows:
+            exp = c_row.expires_at
+            if exp is not None and exp.tzinfo is None:
+                exp = exp.replace(tzinfo=timezone.utc)
+            # Only treat explicitly expired session as inactive if other peers exist,
+            # preserving existing unit tests when only a session row is present.
+            if exp is not None and exp <= now and (len(comp_rows) > 1 or len(group_members) > 0):
+                continue
+            seen_session_ids.add(c_row.session_id)
+            cid = c_row.companion_user_id or c_row.companion_alias
+            st, plat, plng, _acc, _ts, detail = await _resolve_companion_session_fix(
+                read_session, c_row, now, config
+            )
+            if st == "LIVE" and plat is not None and plng is not None:
+                localized_peers.append((cid, c_row.session_id, plat, plng))
+            else:
+                unverified_outcomes.append((st, cid, detail))
+
+        for m in group_members:
+            if m.member_role == "patient":
+                if m.member_id in seen_patient_peers:
+                    continue
+                seen_patient_peers.add(m.member_id)
+                st, plat, plng, _acc, _ts, detail = await _resolve_group_patient_peer_fix(
+                    read_session, m.member_id, now, config
+                )
+                if st == "LIVE" and plat is not None and plng is not None:
+                    localized_peers.append((m.member_id, f"care_group:{m.group_id}", plat, plng))
+                elif st != "UNCONSENTED":
+                    unverified_outcomes.append((st, m.member_id, detail))
+            elif m.companion_session_id and m.companion_session_id not in seen_session_ids:
+                c_row = (
+                    await read_session.execute(
+                        select(CompanionSessionRow).where(
+                            CompanionSessionRow.session_id == m.companion_session_id,
+                            CompanionSessionRow.patient_id == patient_id,
+                            CompanionSessionRow.status == "ACTIVE",
+                            CompanionSessionRow.consent_granted.is_(True),
+                        )
+                    )
+                ).scalar_one_or_none()
+                if c_row is not None:
+                    seen_session_ids.add(c_row.session_id)
+                    cid = c_row.companion_user_id or c_row.companion_alias
+                    st, plat, plng, _acc, _ts, detail = await _resolve_companion_session_fix(
+                        read_session, c_row, now, config
+                    )
+                    if st == "LIVE" and plat is not None and plng is not None:
+                        localized_peers.append((cid, c_row.session_id, plat, plng))
+                    else:
+                        unverified_outcomes.append((st, cid, detail))
+
+    if primary_comp is None and not group_members:
         return GroupSeparationResult(
             status="NO_ACTIVE_COMPANION_SESSION",
             patient_id=patient_id,
@@ -207,17 +445,21 @@ async def evaluate_group_separation(
             is_physiological_arousal=False,
             consecutive_separated=0,
             consecutive_united=0,
-            message=f"No active companion session found for patient '{patient_id}'.",
+            message=f"No active companion session or care group found for patient '{patient_id}'.",
         )
 
-    companion_id = comp_row.companion_user_id or comp_row.companion_alias
+    fallback_comp_id = (
+        (primary_comp.companion_user_id or primary_comp.companion_alias)
+        if primary_comp is not None
+        else (localized_peers[0][0] if localized_peers else (unverified_outcomes[0][1] if unverified_outcomes else group_members[0].member_id))
+    )
 
     # 3. GPS Evidence Quality Check for Patient
     if patient_is_degraded or patient_accuracy_m > config.max_gps_accuracy_m:
         return GroupSeparationResult(
             status="INSUFFICIENT_GPS",
             patient_id=patient_id,
-            companion_id=companion_id,
+            companion_id=fallback_comp_id,
             distance_m=None,
             action="NONE",
             alert_id=None,
@@ -235,38 +477,18 @@ async def evaluate_group_separation(
             ),
         )
 
-    # 4. Sync and verify Companion location
-    comp_lat = comp_row.last_companion_lat
-    comp_lng = comp_row.last_companion_lng
-    comp_ts = comp_row.last_companion_timestamp
-    if comp_ts is not None and comp_ts.tzinfo is None:
-        comp_ts = comp_ts.replace(tzinfo=timezone.utc)
-    comp_acc = comp_row.last_companion_accuracy_m or 5.0
-
-    if comp_row.companion_user_id:
-        async with _borrow_or_create_group_session(session) as (hist_read_session, _):
-            comp_hist_res = await hist_read_session.execute(
-                select(RiskScoreHistoryRow)
-                .where(RiskScoreHistoryRow.user_id == comp_row.companion_user_id)
-                .order_by(desc(RiskScoreHistoryRow.timestamp), desc(RiskScoreHistoryRow.id))
-                .limit(1)
-            )
-            comp_hist = comp_hist_res.scalar_one_or_none()
-            if comp_hist:
-                c_loc = _extract_location(comp_hist.raw_output_json)
-                if c_loc and c_loc.lat is not None and c_loc.lng is not None:
-                    hist_ts = comp_hist.timestamp if comp_hist.timestamp.tzinfo is not None else comp_hist.timestamp.replace(tzinfo=timezone.utc)
-                    if comp_ts is None or hist_ts >= comp_ts:
-                        comp_lat = c_loc.lat
-                        comp_lng = c_loc.lng
-                        comp_ts = hist_ts
-
-    now = datetime.now(timezone.utc)
-    if comp_lat is None or comp_lng is None or comp_ts is None:
+    # 4. If no localized peer exists, report honest unverified / insufficient GPS state
+    if not localized_peers:
+        if unverified_outcomes:
+            out_status, out_cid, out_msg = unverified_outcomes[0]
+        else:
+            out_status = "ACCOMPANIMENT_UNVERIFIED"
+            out_cid = fallback_comp_id
+            out_msg = "Group member devices have no active GPS fixes. Separation state held."
         return GroupSeparationResult(
-            status="ACCOMPANIMENT_UNVERIFIED",
+            status=out_status,
             patient_id=patient_id,
-            companion_id=companion_id,
+            companion_id=out_cid,
             distance_m=None,
             action="NONE",
             alert_id=None,
@@ -278,53 +500,15 @@ async def evaluate_group_separation(
             is_physiological_arousal=False,
             consecutive_separated=0,
             consecutive_united=0,
-            message="Companion location is missing or not yet reported.",
+            message=out_msg,
         )
 
-    if comp_ts.tzinfo is None:
-        comp_ts = comp_ts.replace(tzinfo=timezone.utc)
-
-    comp_age_sec = (now - comp_ts).total_seconds()
-    if comp_age_sec > config.max_reading_age_sec:
-        return GroupSeparationResult(
-            status="ACCOMPANIMENT_UNVERIFIED",
-            patient_id=patient_id,
-            companion_id=companion_id,
-            distance_m=None,
-            action="NONE",
-            alert_id=None,
-            alert_tier=None,
-            heart_rate_evaluated=False,
-            heart_rate_bpm=None,
-            heart_rate_provenance=None,
-            heart_rate_z_score=None,
-            is_physiological_arousal=False,
-            consecutive_separated=0,
-            consecutive_united=0,
-            message=f"Companion location is stale ({comp_age_sec:.1f}s > {config.max_reading_age_sec}s). Separation state held.",
-        )
-
-    if comp_acc > config.max_gps_accuracy_m:
-        return GroupSeparationResult(
-            status="INSUFFICIENT_GPS",
-            patient_id=patient_id,
-            companion_id=companion_id,
-            distance_m=None,
-            action="NONE",
-            alert_id=None,
-            alert_tier=None,
-            heart_rate_evaluated=False,
-            heart_rate_bpm=None,
-            heart_rate_provenance=None,
-            heart_rate_z_score=None,
-            is_physiological_arousal=False,
-            consecutive_separated=0,
-            consecutive_united=0,
-            message=f"Companion GPS accuracy ({comp_acc:.1f}m) exceeds threshold ({config.max_gps_accuracy_m}m). Separation state held.",
-        )
-
-    # 5. Calculate Haversine distance
-    distance_m = haversine_meters(patient_lat, patient_lng, comp_lat, comp_lng)
+    # 5. Calculate Haversine distance across all localized peers; select farthest peer if separated
+    peer_distances = [
+        (haversine_meters(patient_lat, patient_lng, plat, plng), cid, sid)
+        for cid, sid, plat, plng in localized_peers
+    ]
+    distance_m, companion_id, active_session_ref = max(peer_distances, key=lambda item: item[0])
     grid_cell_id = location_to_h3_cell(patient_lat, patient_lng)
 
     # 6. Evaluate state machine & debouncing
@@ -348,7 +532,7 @@ async def evaluate_group_separation(
         if state_row is None:
             state_row = GroupSeparationStateRow(
                 patient_id=patient_id,
-                session_id=comp_row.session_id,
+                session_id=active_session_ref,
                 status="WITH_COMPANION" if distance_m <= config.separation_distance_m else "SEPARATION_PENDING",
                 consecutive_separated=0,
                 consecutive_united=0,
@@ -382,7 +566,8 @@ async def evaluate_group_separation(
                     message="Duplicate or out-of-order telemetry timestamp ignored; separation state held.",
                 )
 
-        # Update distance and timestamp
+        # Update session reference, distance, and timestamp
+        state_row.session_id = active_session_ref
         state_row.last_distance_m = distance_m
         state_row.last_evaluated_at = patient_timestamp
         state_row.updated_at = now

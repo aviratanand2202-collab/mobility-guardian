@@ -2,10 +2,16 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 
-const DASHBOARD_PATH = path.resolve('frontend/src/components/modelComparison/ModelComparisonDashboard.jsx')
-const EVAL_RESULTS_PATH = path.resolve('ml/reports/false_positive_reduction/evaluation_results.json')
-const SELECTED_THRESHOLDS_PATH = path.resolve('ml/reports/false_positive_reduction/selected_thresholds.json')
+const __filename = fileURLToPath(import.meta.url)
+const __dirname = path.dirname(__filename)
+const repoRoot = path.resolve(__dirname, '../..')
+
+const DASHBOARD_PATH = path.resolve(repoRoot, 'frontend/src/components/modelComparison/ModelComparisonDashboard.jsx')
+const EVAL_RESULTS_PATH = path.resolve(repoRoot, 'ml/reports/false_positive_reduction/evaluation_results.json')
+const SELECTED_THRESHOLDS_PATH = path.resolve(repoRoot, 'ml/reports/false_positive_reduction/selected_thresholds.json')
+const APP_JSX_PATH = path.resolve(repoRoot, 'frontend/src/App.jsx')
 
 test('1. ModelComparisonDashboard source code exists and defines expected props and state', () => {
   assert.ok(fs.existsSync(DASHBOARD_PATH), 'ModelComparisonDashboard.jsx must exist')
@@ -107,7 +113,7 @@ test('5. Selected threshold values come from validation metadata and are frozen 
 })
 
 test('6. App.jsx renders Model Comparison View toggle button and component branch', () => {
-  const appSrc = fs.readFileSync(path.resolve('frontend/src/App.jsx'), 'utf-8')
+  const appSrc = fs.readFileSync(APP_JSX_PATH, 'utf-8')
   assert.ok(appSrc.includes("import ModelComparisonDashboard from './components/modelComparison/ModelComparisonDashboard'"))
   assert.ok(appSrc.includes("activeView === 'comparison'"))
   assert.ok(appSrc.includes('<ModelComparisonDashboard />'))

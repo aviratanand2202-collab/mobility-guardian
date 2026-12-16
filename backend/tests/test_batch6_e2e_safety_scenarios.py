@@ -396,6 +396,8 @@ def test_b6_scenario_5_auth_rbac_device_and_consent_lifecycle(monkeypatch):
     monkeypatch.setenv("ENFORCE_HTTPS", "true")
     monkeypatch.setenv("ALLOW_UNAUTHENTICATED_DEV", "false")
     monkeypatch.setenv("ENABLE_DEV_SIMULATION", "false")
+    monkeypatch.setenv("BACKUP_ENCRYPTION_KEY", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+    monkeypatch.setenv("TRUSTED_PROXY_IPS", "testclient")
 
     async def _seed_actors():
         await provision_user_account(

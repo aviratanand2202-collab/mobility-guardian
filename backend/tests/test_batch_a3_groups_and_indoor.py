@@ -763,3 +763,139 @@ def test_expired_companion_session_never_exposed_in_live_group_snapshot():
     assert comp_member["lat"] is None
     assert comp_member["lng"] is None
     assert comp_member["last_seen_at"] is None
+
+
+def test_care_group_patient_peers_trigger_debounced_separation_dedup_and_rejoin_autoresolve():
+    """
+    A CareGroup with two consented patients (without any CompanionSession) must:
+    1. Trigger a single debounced Tier-2 group_separation alert when separated > 50m.
+    2. Deduplicate subsequent separated telemetry onto the same alert_id.
+    3. Auto-resolve the alert to AUTO_RESOLVED when they reunite within 50m.
+    4. Remain honestly unverified (no false alert) when a CareGroup only has unlinked caregiver members.
+    """
+    raw_dev = _seed_a3_accounts()
+    client = _https_client()
+    tok_pri = _login(client, "cg_a3_primary@example.org", "CaregiverPassword!123")
+    h_pri = {"Authorization": f"Bearer {tok_pri}"}
+    _grant_consent(client, tok_pri, "pat_a3_1", "cg_a3_primary")
+
+    async def _seed_pat2_link_and_dev() -> str:
+        await link_caregiver_patient(
+            caregiver_id="cg_a3_primary",
+            patient_id="pat_a3_2",
+            access_level="primary_guardian",
+            granted_by="test_seed",
+        )
+        _, pat2_dev = await create_patient_device(
+            patient_id="pat_a3_2",
+            device_name="Wristband A3-2",
+            created_by="cg_a3_primary",
+        )
+        return pat2_dev
+
+    pat2_dev = asyncio.run(_seed_pat2_link_and_dev())
+    _grant_consent(client, tok_pri, "pat_a3_2", "cg_a3_primary")
+
+    # 1. Group with ONLY an unlinked primary_caregiver (no companion_session_id, no GPS) -> no false alert
+    r_unlinked = client.post(
+        "/api/groups",
+        headers=h_pri,
+        json={
+            "name": "Caregiver Only Walk",
+            "group_type": "family",
+            "primary_patient_id": "pat_a3_1",
+            "members": [
+                {"member_id": "cg_a3_primary", "display_label": "Primary Mom", "member_role": "primary_caregiver"}
+            ],
+        },
+    )
+    assert r_unlinked.status_code == 201, r_unlinked.text
+    gid_unlinked = r_unlinked.json()["group_id"]
+
+    t0 = datetime.now(timezone.utc) - timedelta(seconds=20)
+    r_p1_base = client.post(
+        "/api/telemetry/ingest",
+        headers={"Authorization": f"Bearer {raw_dev}"},
+        json=_telemetry_body(t0.isoformat()),
+    )
+    assert r_p1_base.status_code == 200
+    assert client.get("/api/alerts/user/pat_a3_1", headers=h_pri).json() == []
+    assert client.delete(f"/api/groups/{gid_unlinked}", headers=h_pri).status_code == 200
+
+    # 2. School Trip group with consented pat_a3_2 (no CompanionSession)
+    r_grp = client.post(
+        "/api/groups",
+        headers=h_pri,
+        json={
+            "name": "Museum School Trip",
+            "group_type": "school_trip",
+            "primary_patient_id": "pat_a3_1",
+            "members": [
+                {"member_id": "pat_a3_2", "display_label": "Peer Arthur", "member_role": "patient"}
+            ],
+        },
+    )
+    assert r_grp.status_code == 201, r_grp.text
+
+    # Seed pat_a3_2 ~155m north of pat_a3_1
+    r_p2 = client.post(
+        "/api/telemetry/ingest",
+        headers={"Authorization": f"Bearer {pat2_dev}"},
+        json={
+            **_telemetry_body((t0 + timedelta(seconds=1)).isoformat()),
+            "user_id": "pat_a3_2",
+            "location": {"lat": 37.7763, "lng": -122.4194},
+        },
+    )
+    assert r_p2.status_code == 200, r_p2.text
+
+    # Reading 1 separated (debouncing -> no alert yet)
+    assert client.post(
+        "/api/telemetry/ingest",
+        headers={"Authorization": f"Bearer {raw_dev}"},
+        json=_telemetry_body((t0 + timedelta(seconds=2)).isoformat()),
+    ).status_code == 200
+    assert [
+        a for a in client.get("/api/alerts/user/pat_a3_1", headers=h_pri).json()
+        if a.get("zone_id") == "group_separation"
+    ] == []
+
+    # Reading 2 separated -> triggers single persistent PENDING alert
+    assert client.post(
+        "/api/telemetry/ingest",
+        headers={"Authorization": f"Bearer {raw_dev}"},
+        json=_telemetry_body((t0 + timedelta(seconds=4)).isoformat()),
+    ).status_code == 200
+    # Reading 3 still separated -> deduplicates cleanly (still 1 alert)
+    assert client.post(
+        "/api/telemetry/ingest",
+        headers={"Authorization": f"Bearer {raw_dev}"},
+        json=_telemetry_body((t0 + timedelta(seconds=6)).isoformat()),
+    ).status_code == 200
+
+    sep_alerts = [
+        a for a in client.get("/api/alerts/user/pat_a3_1", headers=h_pri).json()
+        if a.get("zone_id") == "group_separation"
+    ]
+    assert len(sep_alerts) == 1
+    assert sep_alerts[0]["status"] == "PENDING"
+    assert sep_alerts[0]["alert_tier"] == 2
+    alert_id = sep_alerts[0]["alert_id"]
+
+    # 3. pat_a3_1 moves right next to pat_a3_2 (<= 50m) for 2 readings -> AUTO_RESOLVED
+    for step in (8, 10):
+        assert client.post(
+            "/api/telemetry/ingest",
+            headers={"Authorization": f"Bearer {raw_dev}"},
+            json={
+                **_telemetry_body((t0 + timedelta(seconds=step)).isoformat()),
+                "location": {"lat": 37.7763, "lng": -122.4194},
+            },
+        ).status_code == 200
+
+    resolved_alerts = [
+        a for a in client.get("/api/alerts/user/pat_a3_1", headers=h_pri).json()
+        if a.get("alert_id") == alert_id
+    ]
+    assert len(resolved_alerts) == 1
+    assert resolved_alerts[0]["status"] == "AUTO_RESOLVED"

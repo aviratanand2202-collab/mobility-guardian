@@ -518,8 +518,8 @@ def test_scenario_6_safe_zone_geofence_companion_and_group_separation(client: Te
     sid = inv["session_id"]
     token = inv["invite_token"]
     acc = client.post(
-        f"/api/companion/invite/{token}/consent",
-        json={"granted": True, "companion_alias": "CarePartner"},
+        "/api/companion/invite/consent",
+        json={"invite_token": token, "granted": True, "companion_alias": "CarePartner"},
     )
     assert acc.status_code == 200
 

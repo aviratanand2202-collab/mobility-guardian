@@ -9,21 +9,26 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+const __filename = fileURLToPath(import.meta.url)
+const __dirname = path.dirname(__filename)
+const repoRoot = path.resolve(__dirname, '../..')
 
 const mapPanelCode = fs.readFileSync(
-  path.resolve('frontend/src/components/MapPanel.jsx'),
+  path.resolve(repoRoot, 'frontend/src/components/MapPanel.jsx'),
   'utf8'
 )
 const appCode = fs.readFileSync(
-  path.resolve('frontend/src/App.jsx'),
+  path.resolve(repoRoot, 'frontend/src/App.jsx'),
   'utf8'
 )
 const caregiverCode = fs.readFileSync(
-  path.resolve('frontend/src/components/caregiver/CaregiverDashboard.jsx'),
+  path.resolve(repoRoot, 'frontend/src/components/caregiver/CaregiverDashboard.jsx'),
   'utf8'
 )
 const riskPanelCode = fs.readFileSync(
-  path.resolve('frontend/src/components/RiskPanel.jsx'),
+  path.resolve(repoRoot, 'frontend/src/components/RiskPanel.jsx'),
   'utf8'
 )
 

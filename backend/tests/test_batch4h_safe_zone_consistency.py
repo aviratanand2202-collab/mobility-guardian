@@ -139,7 +139,7 @@ def _create_companion_session(client: TestClient, patient_id: str, comp_lat: flo
     assert res.status_code == 201 or res.status_code == 200
     sid = res.json()["session_id"]
     tok = res.json()["invite_token"]
-    c_res = client.post(f"/api/companion/invite/{tok}/consent", json={"granted": True})
+    c_res = client.post("/api/companion/invite/consent", json={"invite_token": tok, "granted": True})
     assert c_res.status_code == 200
     l_res = client.post(
         f"/api/companion/sessions/{sid}/location",

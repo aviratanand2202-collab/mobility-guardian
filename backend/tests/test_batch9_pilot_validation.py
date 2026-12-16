@@ -201,8 +201,8 @@ def _setup_active_companion(
     invite_token = create_res.json()["invite_token"]
 
     consent_res = client.post(
-        f"/api/companion/invite/{invite_token}/consent",
-        json={"granted": True, "companion_alias": "Pilot Companion"},
+        "/api/companion/invite/consent",
+        json={"invite_token": invite_token, "granted": True, "companion_alias": "Pilot Companion"},
     )
     assert consent_res.status_code == 200
 
@@ -257,7 +257,7 @@ def test_b9_companion_termination_and_consent_revoke_resolve_separation_alerts()
 
             stop_res = client.post(
                 f"/api/companion/sessions/{sid_stop}/stop-sharing",
-                params={"companion_token": tok_stop},
+                json={"companion_token": tok_stop},
             )
             assert stop_res.status_code == 200
             resolved_msg = ws.receive_json()
@@ -667,6 +667,7 @@ def test_b9_clean_db_deployment_cli_production_boot_and_restart(tmp_path):
     env["ENFORCE_HTTPS"] = "true"
     env["ALLOW_UNAUTHENTICATED_DEV"] = "false"
     env["ENABLE_DEV_SIMULATION"] = "false"
+    env["BACKUP_ENCRYPTION_KEY"] = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
     env["PYTHONPATH"] = f"{_REPO_ROOT}{os.pathsep}{_BACKEND_DIR}"
 
     # 1. Run operator CLI to provision primary guardian linked to synthetic patient, plus patient user

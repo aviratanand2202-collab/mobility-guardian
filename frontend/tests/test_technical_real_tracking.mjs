@@ -62,10 +62,13 @@ function getFreePort() {
 let liveApiBase = null
 let serverProc = null
 let tempFixtureDir = null
+let hasGeolifeDataset = false
+let geolifeSkipReason = ''
 
 test.before(async () => {
   tempFixtureDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mg-real-tracking-'))
   const dbPath = path.join(tempFixtureDir, 'fixture.db')
+  const statusPath = path.join(tempFixtureDir, 'geolife_status.json')
   const port = await getFreePort()
   const pyExe = resolvePythonExecutable()
 
@@ -119,6 +122,8 @@ async def seed_fixture():
         "test_user_2": repo_root / "ml" / "data" / "raw" / "geolife" / "002" / "Trajectory" / "20081023124523.plt",
     }
     now = datetime.now(timezone.utc)
+    geolife_ready = True
+    missing_sources = []
     async with async_session() as session:
         for uid in ("test_user_000", "test_user_2", "test_user_3"):
             session.add(ConsentRecordRow(
@@ -144,12 +149,17 @@ async def seed_fixture():
                         grid_cell_id=cell,
                         raw_output_json=raw_json,
                     ))
-            else:
+            elif fallback_plts[uid].is_file():
                 for lat, lng, alt, ts_iso in load_geolife_sample(fallback_plts[uid], 30):
                     ts_dt = datetime.fromisoformat(ts_iso)
                     payload = {"user_id": uid, "timestamp": ts_iso, "risk_tier": "QUIESCENT", "risk_score": 12.0, "polling_tier": 0, "location": {"lat": lat, "lng": lng, "altitude_m": alt}}
                     session.add(RiskScoreHistoryRow(user_id=uid, timestamp=ts_dt, risk_tier="QUIESCENT", risk_score=12.0, polling_tier=0, raw_output_json=json.dumps(payload)))
+            else:
+                geolife_ready = False
+                missing_sources.append(str(fallback_plts[uid]))
         await session.commit()
+    with open(os.environ["MG_GEOLIFE_STATUS_PATH"], "w", encoding="utf-8") as sf:
+        json.dump({"geolife_ready": geolife_ready, "missing": missing_sources}, sf)
 
 asyncio.run(seed_fixture())
 uvicorn.run(app, host="127.0.0.1", port=int(os.environ["MG_TEST_PORT"]), log_level="warning")
@@ -166,6 +176,7 @@ uvicorn.run(app, host="127.0.0.1", port=int(os.environ["MG_TEST_PORT"]), log_lev
       DATABASE_PATH: dbPath,
       MG_REPO_ROOT: repoRoot,
       MG_TEST_PORT: String(port),
+      MG_GEOLIFE_STATUS_PATH: statusPath,
       PYTHONPATH: `${repoRoot}${path.delimiter}${path.join(repoRoot, 'backend')}`,
     },
     stdio: ['ignore', 'pipe', 'pipe'],
@@ -197,6 +208,13 @@ uvicorn.run(app, host="127.0.0.1", port=int(os.environ["MG_TEST_PORT"]), log_lev
     if (serverProc && serverProc.exitCode === null) serverProc.kill('SIGKILL')
     if (tempFixtureDir && fs.existsSync(tempFixtureDir)) fs.rmSync(tempFixtureDir, { recursive: true, force: true })
     throw new Error(`Timed out waiting for isolated fixture server at ${liveApiBase}: ${lastStderr}`)
+  }
+  if (fs.existsSync(statusPath)) {
+    const status = JSON.parse(fs.readFileSync(statusPath, 'utf8'))
+    hasGeolifeDataset = Boolean(status.geolife_ready)
+    if (!hasGeolifeDataset) {
+      geolifeSkipReason = `Missing optional external GeoLife dataset (${(status.missing || []).join(', ')}) and no pre-seeded rows in app.db`
+    }
   }
 })
 
@@ -322,7 +340,11 @@ test('7. Group Demo simulation is completely removed and replaced with real Mult
   )
 })
 
-test('8. Real Backend API returns distinct coordinates for test_user_000 and test_user_2, and no-data for test_user_3', async () => {
+test('8. Real Backend API returns distinct coordinates for test_user_000 and test_user_2, and no-data for test_user_3', async (t) => {
+  if (!hasGeolifeDataset) {
+    t.skip(geolifeSkipReason || 'Missing optional external GeoLife dataset')
+    return
+  }
   const res0 = await fetch(`${liveApiBase}/api/risk-history/test_user_000?limit=100`)
   assert.equal(res0.status, 200, 'test_user_000 history endpoint must return 200')
   const data0 = await res0.json()

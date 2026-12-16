@@ -950,3 +950,79 @@ def test_acknowledged_and_escalated_alerts_prevent_duplicate_creation_in_state_m
                 assert len(beh_rows) == 1
 
         asyncio.run(_verify_loop_and_group_and_behavioral())
+
+
+def test_sos_grid_cell_fallback_from_risk_history_and_malformed_json_tolerance():
+    import json
+    _seed_family_fixture()
+
+    with _https_client() as client:
+        cg_token = _login(client, "cg_prim@example.org", "CaregiverPassword!123")
+        pat_token = _login(client, "pat_modb@example.org", "PatientPassword!123")
+        _grant_consent(client, cg_token, "pat_modb", "cg_prim")
+
+        expected_cell = location_to_h3_cell(39.9042, 116.4074)
+        t0 = datetime.now(timezone.utc)
+
+        async def _seed_history_and_pdr():
+            async with app_db.async_session() as s:
+                s.add(PDRStateRow(user_id="pat_modb", tier="ZONE_TRANSITION", last_evaluated_at=t0))
+                s.add(
+                    RiskScoreHistoryRow(
+                        user_id="pat_modb",
+                        timestamp=t0 - timedelta(seconds=10),
+                        risk_tier="QUIESCENT",
+                        risk_score=18.0,
+                        polling_tier=0,
+                        grid_cell_id=expected_cell,
+                        raw_output_json=json.dumps({
+                            "location": {"lat": 39.9042, "lng": 116.4074},
+                            "grid_cell_id": expected_cell,
+                        }),
+                    )
+                )
+                # Newer row with corrupted JSON & no grid_cell_id must not crash fallback
+                s.add(
+                    RiskScoreHistoryRow(
+                        user_id="pat_modb",
+                        timestamp=t0,
+                        risk_tier="QUIESCENT",
+                        risk_score=19.0,
+                        polling_tier=0,
+                        grid_cell_id=None,
+                        raw_output_json="{corrupted-json",
+                    )
+                )
+                await s.commit()
+
+        asyncio.run(_seed_history_and_pdr())
+
+        r_sos = client.post(
+            "/api/alerts/sos",
+            headers={"Authorization": f"Bearer {pat_token}"},
+            json={"user_id": "pat_modb", "note": "Need help without GPS fix"},
+        )
+        assert r_sos.status_code == 200, r_sos.text
+        body = r_sos.json()
+        assert body["created"] is True
+        assert body["alert"]["grid_cell_id"] == expected_cell
+        assert body["alert"]["source_type"] == "PATIENT"
+
+
+def test_sos_grid_cell_fallback_when_no_history_exists():
+    _seed_family_fixture()
+
+    with _https_client() as client:
+        cg_token = _login(client, "cg_prim@example.org", "CaregiverPassword!123")
+        _grant_consent(client, cg_token, "pat_modb", "cg_prim")
+
+        r_sos = client.post(
+            "/api/alerts/sos",
+            headers={"Authorization": f"Bearer {cg_token}"},
+            json={"user_id": "pat_modb", "note": "Manual caregiver SOS"},
+        )
+        assert r_sos.status_code == 200, r_sos.text
+        body = r_sos.json()
+        assert body["created"] is True
+        assert body["alert"]["grid_cell_id"] == "sos_manual"
+        assert body["alert"]["source_type"] == "CAREGIVER"
